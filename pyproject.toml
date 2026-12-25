@@ -1,0 +1,97 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "roark-device"
+version = "0.1.0"
+description = "Run your Roark-hosted voice agent on local hardware such as a Raspberry Pi: wake word, WebRTC, local tools."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+authors = [{ name = "Roark", email = "support@roark.ai" }]
+keywords = ["roark", "voice-ai", "voice-agent", "raspberry-pi", "webrtc", "wake-word"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: POSIX :: Linux",
+  "Operating System :: MacOS",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Multimedia :: Sound/Audio :: Speech",
+  "Topic :: Home Automation",
+]
+dependencies = [
+  # The media stack: pipecat's SmallWebRTCConnection, the answering peer the reference
+  # client uses, over aiortc. Only the connection is used, never a pipecat pipeline.
+  # aiortc is listed itself rather than through pipecat's [webrtc] extra, which also
+  # pulls in opencv for video this SDK never handles.
+  "pipecat-ai>=1.15,<2",
+  "aiortc>=1.17,<2",
+  # Signalling and minting.
+  "aiohttp>=3.9,<4",
+  "numpy>=1.26,<3",
+  # Microphone and speaker through PortAudio (ALSA on a Pi). Pure Python on top of the
+  # system's libportaudio2.
+  "sounddevice>=0.4.6,<1",
+]
+
+[project.optional-dependencies]
+# The default wake-word engine runs openWakeWord's ONNX models. onnxruntime already
+# arrives with pipecat today; the extra keeps that explicit if pipecat ever drops it.
+wakeword = ["onnxruntime>=1.17,<2"]
+# Picovoice Porcupine as the wake-word engine (needs a free Picovoice access key).
+porcupine = ["pvporcupine>=3,<5"]
+# Acoustic echo cancellation through SpeexDSP. Builds from source: needs
+# libspeexdsp-dev and swig on the system (see the README).
+aec = ["speexdsp>=0.1.1,<1"]
+# A push button on a Raspberry Pi GPIO pin as push-to-talk.
+gpio = ["gpiozero>=2,<3"]
+dev = [
+  "pytest>=8",
+  "pytest-asyncio>=0.23",
+  "ruff>=0.6",
+  "mypy>=1.10",
+]
+
+[project.scripts]
+roark-device = "roark_device.cli:main"
+
+[project.urls]
+Homepage = "https://roark.ai"
+Documentation = "https://docs.roark.ai"
+Repository = "https://github.com/roarkhq/sdk-roark-device-python"
+Issues = "https://github.com/roarkhq/sdk-roark-device-python/issues"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/roark_device"]
+
+[tool.hatch.build.targets.sdist]
+include = ["src", "tests", "deploy", "examples", "README.md", "LICENSE", "CHANGELOG.md"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "N", "ASYNC", "RUF"]
+# ASYNC110: polling is_playing is deliberate; playback state lives in the audio thread.
+ignore = ["RUF001", "RUF002", "RUF003", "ASYNC110"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+warn_unused_ignores = true
+files = ["src/roark_device"]
+
+[[tool.mypy.overrides]]
+module = ["aiortc.*", "av.*", "sounddevice", "pvporcupine", "speexdsp", "gpiozero", "onnxruntime"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]

@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+      - name: Ruff
+        run: |
+          ruff check .
+          ruff format --check .
+      - name: Mypy (strict)
+        run: mypy
+
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev,wakeword]"
+      # The real openWakeWord models, so the wake-word tests run against them too.
+      # Checksums are pinned in roark_device/wakeword/models.py.
+      - name: Cache wake-word models
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/roark-device/openwakeword
+          key: openwakeword-v0.5.1
+      - name: Download wake-word models
+        run: roark-device download-models
+      # No Roark API is reachable from here or needed: the handshake runs against a
+      # fake API on 127.0.0.1, and the WebRTC loopback test uses host candidates only.
+      - name: Test
+        run: pytest -q -rs
+
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build
+        run: |
+          python -m pip install --upgrade pip build pipx
+          python -m build
+      - name: Install the wheel with pipx and run the CLI
+        run: |
+          pipx install dist/*.whl
+          roark-device --version
+          # Without credentials, `run` must refuse with the configuration exit code.
+          set +e; roark-device run --push-to-talk; code=$?; set -e
+          test "$code" = 78

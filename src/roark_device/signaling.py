@@ -1,0 +1,384 @@
+"""Start a call with a Roark-hosted agent on the device channel: mint, then five signalling calls.
+
+The hosted agent is the WebRTC offerer and this device answers it, the same as a
+browser running Roark's web SDK. The difference is the channel: the conversation is
+minted with ``channel: "device"``, so its client token is bound to no origin and the
+device sends no ``Origin`` header.
+
+0. ``POST /v1/agent/{agentId}/conversations`` (API key) mints a single-use client token.
+1. ``POST /v1/web/voice/sessions`` spends the client token and returns the session,
+   a session token and the relay (ICE) servers.
+2. ``POST .../connect`` starts the hosted agent and is held open until the agent has
+   the answer, so it runs alongside the next two steps.
+3. ``GET ...`` is polled for the agent's offer.
+4. pipecat's ``SmallWebRTCConnection`` (natively the answering side) answers it, and
+   the answer goes to ``POST .../answer``.
+5. ``POST .../end`` when the call is over, which also ends the agent's session and
+   stops billing. Safe to repeat.
+
+Steps 1 to 5 are a port of the reference client Roark's own simulated caller uses.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import time
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from typing import Any, Protocol
+
+import aiohttp
+
+from roark_device._version import USER_AGENT
+from roark_device.errors import RoarkApiError, SessionJoinError, api_error_of
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_BASE_URL = "https://api.roark.ai"
+
+CLIENT_TOKEN_HEADER = "x-roark-client-token"
+SESSION_TOKEN_HEADER = "x-roark-session-token"
+
+# Without relay servers from the session, a public STUN server, so the device gathers
+# a server-reflexive candidate the agent can reach.
+DEFAULT_ICE_SERVERS: tuple[str, ...] = ("stun:stun.l.google.com:19302",)
+
+# The agent's offer arrives within a few seconds of /connect; the API holds /connect
+# for at most about 20s.
+OFFER_WAIT_SECS = 25.0
+OFFER_POLL_SECS = 0.25
+REQUEST_TIMEOUT_SECS = 30.0
+END_TIMEOUT_SECS = 5.0
+
+# Ending tasks still running, held so they finish even when the caller stopped waiting.
+_ENDING: set[asyncio.Task[None]] = set()
+
+
+class Answerer(Protocol):
+    """The answering side of the WebRTC connection. pipecat's SmallWebRTCConnection is one."""
+
+    async def initialize(self, sdp: str, type: str) -> None: ...
+
+    def get_answer(self) -> dict[str, Any] | None: ...
+
+    async def disconnect(self) -> None: ...
+
+
+ConnectionFactory = Callable[[list[Any]], Answerer]
+
+
+@dataclass(frozen=True)
+class IceServerConfig:
+    """One relay or STUN server, as the session supplies it."""
+
+    urls: str | list[str]
+    username: str | None = None
+    credential: str | None = None
+
+
+def ice_servers_of(raw: Any) -> list[IceServerConfig]:
+    """The session's ICE servers. Entries are ``{urls, username?, credential?}`` or a bare URL."""
+    servers: list[IceServerConfig] = []
+    for entry in raw or []:
+        if isinstance(entry, str) and entry:
+            servers.append(IceServerConfig(urls=entry))
+        elif isinstance(entry, dict) and entry.get("urls"):
+            servers.append(
+                IceServerConfig(
+                    urls=entry["urls"],
+                    username=entry.get("username"),
+                    credential=entry.get("credential"),
+                )
+            )
+    return servers or [IceServerConfig(urls=url) for url in DEFAULT_ICE_SERVERS]
+
+
+def pipecat_connection(ice_servers: list[IceServerConfig]) -> Answerer:
+    """The default answerer: pipecat's SmallWebRTCConnection (aiortc underneath)."""
+    from pipecat.transports.smallwebrtc.connection import IceServer, SmallWebRTCConnection
+
+    connection: Answerer = SmallWebRTCConnection(
+        ice_servers=[
+            IceServer(urls=s.urls, username=s.username, credential=s.credential)
+            for s in ice_servers
+        ]
+    )
+    return connection
+
+
+@dataclass(frozen=True)
+class DeviceConversation:
+    """A minted device conversation: its id and the single-use token that joins it."""
+
+    id: str
+    client_token: str
+    client_token_expires_at: str | None
+
+
+@dataclass
+class DeviceSession:
+    """A joined call: the answering connection, the session's id, and how to end it."""
+
+    connection: Any
+    session_id: str
+    ice_servers: list[IceServerConfig]
+    status: Callable[[], Awaitable[str | None]]
+    end: Callable[[], Awaitable[None]]
+
+
+def _headers(extra: dict[str, str] | None = None) -> dict[str, str]:
+    headers = {"User-Agent": USER_AGENT}
+    if extra:
+        headers.update(extra)
+    return headers
+
+
+async def _json(resp: aiohttp.ClientResponse) -> Any:
+    try:
+        return await resp.json(content_type=None)
+    except (ValueError, aiohttp.ContentTypeError):
+        return await resp.text()
+
+
+def _data(body: Any, step: str) -> dict[str, Any]:
+    """The customer API's envelope: ``{"data": ...}``."""
+    data = body.get("data") if isinstance(body, dict) else None
+    if not isinstance(data, dict):
+        raise RoarkApiError(f"unexpected response body: {str(body)[:300]}", status=200, step=step)
+    return data
+
+
+async def _request(
+    http: aiohttp.ClientSession,
+    method: str,
+    url: str,
+    *,
+    step: str,
+    ok: tuple[int, ...],
+    headers: dict[str, str],
+    json: Any = None,
+) -> Any:
+    """One API call; a refusal or a network failure becomes a RoarkApiError."""
+    try:
+        async with http.request(method, url, headers=_headers(headers), json=json) as resp:
+            body = await _json(resp)
+            if resp.status not in ok:
+                raise api_error_of(
+                    resp.status, body, step=step, retry_after=resp.headers.get("Retry-After")
+                )
+            return body
+    except (aiohttp.ClientError, TimeoutError) as e:
+        raise RoarkApiError(f"{type(e).__name__}: {e}", step=step) from e
+
+
+async def mint_device_conversation(
+    base_url: str,
+    api_key: str,
+    agent_id: str,
+    *,
+    client_token_ttl_seconds: int | None = None,
+    http: aiohttp.ClientSession | None = None,
+) -> DeviceConversation:
+    """Mint a device conversation with the agent. Raises RoarkApiError."""
+    body: dict[str, Any] = {"modality": "voice", "channel": "device"}
+    if client_token_ttl_seconds is not None:
+        body["clientTokenTtlSeconds"] = client_token_ttl_seconds
+    own = http is None
+    client = http or aiohttp.ClientSession(
+        timeout=aiohttp.ClientTimeout(total=REQUEST_TIMEOUT_SECS)
+    )
+    try:
+        created = await _request(
+            client,
+            "POST",
+            f"{base_url.rstrip('/')}/v1/agent/{agent_id}/conversations",
+            step="mint",
+            ok=(200, 201),
+            headers={"Authorization": f"Bearer {api_key}"},
+            json=body,
+        )
+    finally:
+        if own:
+            await client.close()
+    data = _data(created, "mint")
+    device = data.get("device")
+    if not isinstance(device, dict) or not device.get("clientToken"):
+        raise RoarkApiError(
+            f"the conversation carries no device token: {str(data)[:300]}", status=201, step="mint"
+        )
+    return DeviceConversation(
+        id=str(data.get("id", "")),
+        client_token=str(device["clientToken"]),
+        client_token_expires_at=device.get("clientTokenExpiresAt"),
+    )
+
+
+async def join_device_session(
+    base_url: str,
+    client_token: str,
+    *,
+    connection_factory: ConnectionFactory | None = None,
+    offer_wait_secs: float = OFFER_WAIT_SECS,
+    offer_poll_secs: float = OFFER_POLL_SECS,
+) -> DeviceSession:
+    """Open the session, start the hosted agent, answer its offer.
+
+    Raises RoarkApiError when the API refuses a step, SessionJoinError when the call
+    could not be set up. Either way, a session that was opened has been ended.
+    """
+    make_connection = connection_factory or pipecat_connection
+    base = base_url.rstrip("/")
+    http = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=REQUEST_TIMEOUT_SECS))
+    try:
+        opened = _data(
+            await _request(
+                http,
+                "POST",
+                f"{base}/v1/web/voice/sessions",
+                step="open",
+                ok=(201, 200),
+                headers={CLIENT_TOKEN_HEADER: client_token},
+            ),
+            "open",
+        )
+        session_id = str(opened["sessionId"])
+        session_token = str(opened["sessionToken"])
+        ice_servers = ice_servers_of(opened.get("iceServers"))
+        path = f"{base}/v1/web/voice/sessions/{session_id}"
+        auth = {SESSION_TOKEN_HEADER: session_token}
+        logger.info("Roark session %s opened (%d ICE servers)", session_id, len(ice_servers))
+
+        ended = False
+
+        async def end() -> None:
+            """Safe to repeat: ends the session, and the agent's session with it, once."""
+            nonlocal ended
+            if ended:
+                return
+            ended = True
+            # The request and the client's close run together in a retained task, so a
+            # cancellation here cannot close the client under a request still ending the agent.
+            task = asyncio.create_task(_end_and_close(http, f"{path}/end", auth, session_id))
+            _ENDING.add(task)
+            task.add_done_callback(_ENDING.discard)
+            try:
+                await asyncio.wait_for(asyncio.shield(task), END_TIMEOUT_SECS)
+            except Exception as e:
+                logger.warning(
+                    "Ending Roark session %s failed: %s: %s", session_id, type(e).__name__, e
+                )
+
+        async def status() -> str | None:
+            """The session's status (for example SIGNALING, CONNECTED, ENDED, FAILED)."""
+            if ended or http.closed:
+                return "ENDED"
+            body = await _request(http, "GET", path, step="poll", ok=(200,), headers=auth)
+            value = _data(body, "poll").get("status")
+            return value if isinstance(value, str) else None
+
+        async def connect() -> None:
+            await _request(http, "POST", f"{path}/connect", step="connect", ok=(200,), headers=auth)
+
+        connecting = asyncio.create_task(connect())
+        connection: Answerer | None = None
+        try:
+            offer = await _wait_for_offer(
+                http, path, auth, connecting, wait_secs=offer_wait_secs, poll_secs=offer_poll_secs
+            )
+            connection = make_connection(ice_servers)
+            await connection.initialize(sdp=offer["sdp"], type=offer.get("type", "offer"))
+            answer = connection.get_answer()
+            if not answer:
+                raise SessionJoinError(
+                    "the WebRTC connection produced no answer to the agent's offer"
+                )
+            await _request(
+                http,
+                "POST",
+                f"{path}/answer",
+                step="answer",
+                ok=(200,),
+                headers=auth,
+                json={"sdp": answer["sdp"], "type": answer["type"]},
+            )
+            # /connect returns once the agent has the answer; its failure means no call.
+            await asyncio.wait_for(connecting, timeout=REQUEST_TIMEOUT_SECS)
+        except BaseException:
+            await _settle(connecting)
+            if connection is not None:
+                with contextlib.suppress(Exception):
+                    await connection.disconnect()
+            await end()
+            raise
+        logger.info("Roark session %s answered", session_id)
+        return DeviceSession(
+            connection=connection,
+            session_id=session_id,
+            ice_servers=ice_servers,
+            status=status,
+            end=end,
+        )
+    except BaseException:
+        if not http.closed:
+            await http.close()
+        raise
+
+
+async def _end_and_close(
+    http: aiohttp.ClientSession, url: str, auth: dict[str, str], session_id: str
+) -> None:
+    """End the session, then close the client that ended it."""
+    try:
+        async with http.post(url, headers=_headers(auth)) as resp:
+            if resp.status != 200:
+                text = await resp.text()
+                logger.warning(
+                    "Ending Roark session %s returned HTTP %s: %s",
+                    session_id,
+                    resp.status,
+                    text[:300],
+                )
+    except Exception as e:
+        logger.warning("Ending Roark session %s failed: %s: %s", session_id, type(e).__name__, e)
+    finally:
+        if not http.closed:
+            await http.close()
+
+
+async def _settle(task: asyncio.Task[None]) -> None:
+    """Cancel the task if it is still running and retrieve its outcome."""
+    if not task.done():
+        task.cancel()
+    with contextlib.suppress(BaseException):
+        await task
+
+
+async def _wait_for_offer(
+    http: aiohttp.ClientSession,
+    path: str,
+    auth: dict[str, str],
+    connecting: asyncio.Task[None],
+    *,
+    wait_secs: float,
+    poll_secs: float,
+) -> dict[str, Any]:
+    """Poll the session for the agent's offer, as the browser does."""
+    deadline = time.monotonic() + wait_secs
+    while time.monotonic() < deadline:
+        if connecting.done() and not connecting.cancelled():
+            failure = connecting.exception()
+            if failure is not None:
+                raise failure
+        body = await _request(http, "GET", path, step="poll", ok=(200,), headers=auth)
+        data = _data(body, "poll")
+        if data.get("status") in ("ENDED", "FAILED"):
+            raise SessionJoinError(
+                f"the session {str(data.get('status')).lower()} before the agent offered"
+            )
+        offer = data.get("offer")
+        if isinstance(offer, dict) and offer.get("sdp"):
+            return offer
+        await asyncio.sleep(poll_secs)
+    raise SessionJoinError(f"no offer from the agent within {wait_secs:.0f}s")

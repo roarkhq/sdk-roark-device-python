@@ -1,0 +1,33 @@
+# roark-device configuration. Every setting is optional; these are the defaults.
+# The API key and agent id come from ROARK_API_KEY and ROARK_AGENT_ID (keep the key out of this file).
+
+# base_url = "https://api.roark.ai"
+
+# Wake word: a pre-trained openWakeWord model (hey_jarvis, alexa, hey_mycroft, hey_rhasspy),
+# a path to your own .onnx model, "push-to-talk", or "porcupine".
+wake_word = "hey_jarvis"
+wake_threshold = 0.5
+# push_to_talk_gpio = 17          # a button on GPIO 17 (BCM), with wake_word = "push-to-talk"
+# porcupine_keywords = ["porcupine"]
+
+# Audio devices: a PortAudio index or part of the name (see `roark-device devices`).
+# input_device = "USB"
+# output_device = "USB"
+# input_rate = 48000              # default: the device's own rate
+# output_rate = 48000
+
+# Half-duplex mutes the microphone while the agent speaks, so it never hears itself.
+# Turn it off only with a headset or echo cancellation.
+half_duplex = true
+echo_cancellation = false         # needs the [aec] extra
+earcons = true
+
+silence_timeout_secs = 30
+max_call_secs = 600
+stop_phrases = ["stop listening", "goodbye", "hang up", "that's all"]
+
+connect_attempts = 4
+backoff_initial_secs = 1.0
+backoff_max_secs = 30.0
+
+log_level = "INFO"

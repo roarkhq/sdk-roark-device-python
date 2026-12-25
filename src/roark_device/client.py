@@ -1,0 +1,314 @@
+"""RoarkDevice: talk to your Roark-hosted agent from local hardware.
+
+    device = RoarkDevice(api_key="...", agent_id="...")
+    asyncio.run(device.run())
+
+The run loop: idle → wake word → earcon → mint and join → talk until the call ends
+→ end the session → idle. The wake-word engine is not fed during a call, so the
+agent's voice cannot wake it, and it is reset before it listens again.
+
+Starting a call retries with exponential backoff when the failure is transient (the
+network, a 5xx, a 429, no offer in time). A refusal that trying again cannot fix is
+never retried: a configuration refusal (device sessions not enabled, a bad key, an
+unknown agent) stops ``run`` with ``RoarkApiError``. A billing refusal (out of
+credit, at the spend cap) plays the error tone and goes back to idle, so a top-up
+takes effect at the next wake without touching the device.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import enum
+import logging
+import random
+from collections.abc import Awaitable, Callable, Sequence
+from typing import Any, TypeVar
+
+from roark_device.audio import earcon
+from roark_device.audio.base import AudioIO
+from roark_device.call import Call, CallResult, EndReason, EventCallback
+from roark_device.config import DEFAULT_STOP_PHRASES, DeviceConfig
+from roark_device.errors import ConfigError, RoarkApiError, SessionJoinError
+from roark_device.signaling import (
+    DEFAULT_BASE_URL,
+    ConnectionFactory,
+    DeviceSession,
+    join_device_session,
+    mint_device_conversation,
+)
+from roark_device.tools import ToolRegistry
+from roark_device.wakeword.base import WakeWordEngine
+
+logger = logging.getLogger(__name__)
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+
+class DeviceState(enum.StrEnum):
+    IDLE = "idle"
+    CONNECTING = "connecting"
+    IN_CALL = "in_call"
+    STOPPED = "stopped"
+
+
+class Backoff:
+    """Exponential backoff with full jitter: 1 s, 2 s, 4 s ... capped, each randomised down."""
+
+    def __init__(
+        self, initial: float = 1.0, maximum: float = 30.0, *, rng: random.Random | None = None
+    ) -> None:
+        self.initial = initial
+        self.maximum = maximum
+        self._rng = rng or random.Random()
+
+    def delay(self, attempt: int, *, retry_after: float | None = None) -> float:
+        """The wait before retry number ``attempt`` (1 for the first retry)."""
+        cap = min(self.maximum, self.initial * (2 ** (attempt - 1)))
+        delay = self._rng.uniform(cap / 2, cap)
+        if retry_after is not None:
+            delay = max(delay, min(retry_after, self.maximum))
+        return delay
+
+
+class RoarkDevice:
+    def __init__(
+        self,
+        api_key: str,
+        agent_id: str,
+        base_url: str = DEFAULT_BASE_URL,
+        *,
+        audio: AudioIO | None = None,
+        wake_word: WakeWordEngine | None = None,
+        half_duplex: bool = True,
+        earcons: bool = True,
+        silence_timeout_secs: float = 30.0,
+        max_call_secs: float = 600.0,
+        stop_phrases: Sequence[str] = DEFAULT_STOP_PHRASES,
+        connect_attempts: int = 4,
+        backoff: Backoff | None = None,
+        on_event: EventCallback | None = None,
+        on_state: Callable[[DeviceState], Awaitable[None] | None] | None = None,
+        connection_factory: ConnectionFactory | None = None,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ) -> None:
+        if not api_key:
+            raise ConfigError("api_key is required")
+        if not agent_id:
+            raise ConfigError("agent_id is required")
+        self.api_key = api_key
+        self.agent_id = agent_id
+        self.base_url = base_url.rstrip("/")
+        self._audio = audio
+        self._wake_word = wake_word
+        self.half_duplex = half_duplex
+        self.earcons = earcons
+        self.silence_timeout_secs = silence_timeout_secs
+        self.max_call_secs = max_call_secs
+        self.stop_phrases = list(stop_phrases)
+        self.connect_attempts = max(1, connect_attempts)
+        self.backoff = backoff or Backoff()
+        self.on_event = on_event
+        self.on_state = on_state
+        self.registry = ToolRegistry()
+        self._connection_factory = connection_factory
+        self._sleep = sleep
+        self.state = DeviceState.STOPPED
+        self._running = False
+        self._stopping = asyncio.Event()
+        self._call: Call | None = None
+
+    @classmethod
+    def from_config(
+        cls,
+        config: DeviceConfig,
+        *,
+        audio: AudioIO | None = None,
+        wake_word: WakeWordEngine | None = None,
+        **kwargs: Any,
+    ) -> RoarkDevice:
+        api_key, agent_id = config.require_credentials()
+        return cls(
+            api_key,
+            agent_id,
+            config.base_url,
+            audio=audio,
+            wake_word=wake_word,
+            half_duplex=config.half_duplex,
+            earcons=config.earcons,
+            silence_timeout_secs=config.silence_timeout_secs,
+            max_call_secs=config.max_call_secs,
+            stop_phrases=config.stop_phrases,
+            connect_attempts=config.connect_attempts,
+            backoff=Backoff(config.backoff_initial_secs, config.backoff_max_secs),
+            **kwargs,
+        )
+
+    # --- tools ----------------------------------------------------------------------------------
+
+    def tool(self, function: F | None = None, /, **options: Any) -> Any:
+        """Register a device tool: ``@device.tool`` or ``@device.tool(timeout=5)``.
+
+        Not yet live: Roark agents cannot call device tools yet. See ``roark_device.tools``.
+        """
+        if function is not None:
+            return self.registry.tool(function, **options)
+        return self.registry.tool(**options)
+
+    # --- one call -------------------------------------------------------------------------------
+
+    async def connect(self) -> DeviceSession:
+        """Mint a device conversation and join it. One attempt; raises on failure."""
+        conversation = await mint_device_conversation(self.base_url, self.api_key, self.agent_id)
+        logger.info("Minted conversation %s", conversation.id)
+        return await join_device_session(
+            self.base_url, conversation.client_token, connection_factory=self._connection_factory
+        )
+
+    async def connect_with_retry(self) -> DeviceSession:
+        """``connect`` with backoff on transient failures. Raises the last error."""
+        attempt = 0
+        while True:
+            attempt += 1
+            try:
+                return await self.connect()
+            except (RoarkApiError, SessionJoinError) as e:
+                if not e.retryable:
+                    raise
+                if attempt >= self.connect_attempts or self._stopping.is_set():
+                    raise
+                retry_after = e.retry_after if isinstance(e, RoarkApiError) else None
+                delay = self.backoff.delay(attempt, retry_after=retry_after)
+                logger.warning(
+                    "Starting the call failed (%s); retry %d of %d in %.1fs",
+                    e,
+                    attempt,
+                    self.connect_attempts - 1,
+                    delay,
+                )
+                await self._sleep(delay)
+
+    async def talk(self, audio: AudioIO | None = None) -> CallResult:
+        """Start one call now (no wake word), run it to its end, and end the session."""
+        audio = audio or self._require_audio()
+        if not self._running:
+            # Called on its own, not from run(): open the audio for this one call.
+            await audio.start()
+            try:
+                return await self._talk(audio)
+            finally:
+                await self._set_state(DeviceState.STOPPED)
+                with contextlib.suppress(Exception):
+                    await audio.stop()
+        return await self._talk(audio)
+
+    async def _talk(self, audio: AudioIO) -> CallResult:
+        await self._set_state(DeviceState.CONNECTING)
+        session = await self.connect_with_retry()
+        try:
+            await self._set_state(DeviceState.IN_CALL)
+            self._call = Call(
+                session,
+                audio,
+                tools=self.registry,
+                on_event=self.on_event,
+                half_duplex=self.half_duplex,
+                silence_timeout_secs=self.silence_timeout_secs,
+                max_call_secs=self.max_call_secs,
+                stop_phrases=self.stop_phrases,
+            )
+            if self._stopping.is_set():
+                self._call.stop()
+            result = await self._call.run()
+            logger.info(
+                "Call %s ended: %s after %.0fs",
+                result.session_id,
+                result.reason,
+                result.duration_secs,
+            )
+            return result
+        finally:
+            self._call = None
+            await session.end()
+
+    # --- the loop -------------------------------------------------------------------------------
+
+    def stop(self) -> None:
+        """End any call and leave ``run``."""
+        self._stopping.set()
+        if self._call is not None:
+            self._call.stop()
+
+    async def run(self) -> None:
+        """Listen for the wake word and hold calls until ``stop()``.
+
+        Raises RoarkApiError on a refusal that needs a configuration change.
+        """
+        audio = self._require_audio()
+        engine = self._wake_word
+        if engine is None:
+            raise ConfigError("run() needs a wake_word engine (or PushToTalk)")
+        self._stopping.clear()
+        self._running = True
+        await audio.start()
+        try:
+            while not self._stopping.is_set():
+                await self._set_state(DeviceState.IDLE)
+                if not await self._wait_for_wake(audio, engine):
+                    break
+                logger.info("Wake word (%s)", engine.name)
+                self._earcon(audio, earcon.wake)
+                try:
+                    result = await self.talk(audio)
+                except (RoarkApiError, SessionJoinError) as e:
+                    self._earcon(audio, earcon.error)
+                    if isinstance(e, RoarkApiError) and not e.retryable and not e.billing:
+                        logger.error("Roark refused the call: %s", e)
+                        raise
+                    logger.error("Could not start the call: %s", e)
+                    continue
+                if result.reason != EndReason.STOPPED:
+                    self._earcon(audio, earcon.end)
+                # Let the tone play out before listening again, and drop what was heard meanwhile.
+                while audio.is_playing and not self._stopping.is_set():
+                    await asyncio.sleep(0.05)
+                audio.drain_input()
+        finally:
+            self._running = False
+            await self._set_state(DeviceState.STOPPED)
+            with contextlib.suppress(Exception):
+                await audio.stop()
+
+    async def _wait_for_wake(self, audio: AudioIO, engine: WakeWordEngine) -> bool:
+        engine.reset()
+        audio.drain_input()
+        while not self._stopping.is_set():
+            frame = await audio.read()
+            if engine.feed(frame):
+                return True
+        return False
+
+    # --- helpers --------------------------------------------------------------------------------
+
+    def _require_audio(self) -> AudioIO:
+        if self._audio is None:
+            from roark_device.audio.sounddevice_io import SoundDeviceAudio
+
+            self._audio = SoundDeviceAudio()
+        return self._audio
+
+    def _earcon(self, audio: AudioIO, make: Callable[[], Any]) -> None:
+        if self.earcons:
+            audio.play(make(), earcon.EARCON_RATE)
+
+    async def _set_state(self, state: DeviceState) -> None:
+        if state == self.state:
+            return
+        self.state = state
+        if self.on_state is not None:
+            try:
+                result = self.on_state(state)
+                if asyncio.iscoroutine(result):
+                    await result
+            except Exception:
+                logger.exception("on_state callback failed")

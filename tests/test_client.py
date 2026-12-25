@@ -1,0 +1,246 @@
+"""The run loop end to end: push-to-talk → mint → five-call handshake → call → end → idle.
+
+HTTP runs against the fake Roark API on 127.0.0.1 and the WebRTC connection is a
+fake, so this is the whole device path minus real media and real hardware.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import random
+
+import numpy as np
+import pytest
+from fakes import FakeConnection
+from handshake import AGENT, API_KEY
+
+from roark_device import Backoff, DeviceState, RoarkApiError, RoarkDevice
+from roark_device.audio import earcon
+from roark_device.audio.memory import MemoryAudio
+from roark_device.call import EndReason
+from roark_device.wakeword.push_to_talk import PushToTalk
+
+
+class ScriptedConnection(FakeConnection):
+    """A fake agent: connects, says a few words, then does what ``ending`` says."""
+
+    ending = "ended"
+
+    async def connect(self) -> None:
+        await super().connect()
+        asyncio.get_running_loop().call_later(0.01, lambda: asyncio.ensure_future(self._script()))
+
+    async def _script(self) -> None:
+        await self.emit("connected")
+        tone = (np.sin(np.arange(4800) / 48_000 * 2 * np.pi * 300) * 8000).astype(np.int16)
+        self.agent_track.say(tone)
+        await asyncio.sleep(0.15)
+        if self.ending == "ended":
+            await self.emit("app-message", {"type": "ended", "reason": "completed"})
+        elif self.ending == "ice_failed":
+            await self.emit("failed")
+
+
+class CountingPushToTalk(PushToTalk):
+    """Push-to-talk that records the device's state at every frame it is fed."""
+
+    def __init__(self, device_state) -> None:
+        super().__init__()
+        self.fed_in: list[DeviceState] = []
+        self._state = device_state
+
+    def feed(self, frame):
+        self.fed_in.append(self._state())
+        return super().feed(frame)
+
+
+async def no_sleep(_: float) -> None:
+    await asyncio.sleep(0)
+
+
+def make_device(api, connection_cls=ScriptedConnection, **kwargs) -> RoarkDevice:
+    made: list[FakeConnection] = []
+
+    def factory(ice):
+        made.append(connection_cls(ice))
+        return made[-1]
+
+    kwargs.setdefault("audio", MemoryAudio(realtime=True))
+    kwargs.setdefault("sleep", no_sleep)
+    device = RoarkDevice(
+        api_key=API_KEY,
+        agent_id=AGENT,
+        base_url=api.base_url,
+        connection_factory=factory,
+        silence_timeout_secs=5,
+        **kwargs,
+    )
+    device.connections = made  # type: ignore[attr-defined]
+    return device
+
+
+async def wait_until(predicate, within=5.0):
+    deadline = asyncio.get_running_loop().time() + within
+    while not predicate():
+        if asyncio.get_running_loop().time() > deadline:
+            raise AssertionError("timed out")
+        await asyncio.sleep(0.01)
+
+
+async def test_push_to_talk_runs_a_whole_call_and_returns_to_idle(api):
+    states: list[DeviceState] = []
+    device = make_device(api, on_state=states.append)
+    ptt = CountingPushToTalk(lambda: device.state)
+    device._wake_word = ptt
+    runner = asyncio.create_task(device.run())
+
+    await wait_until(lambda: device.state == DeviceState.IDLE and ptt.fed_in)
+    ptt.press()
+    await wait_until(lambda: api.ended == 1)
+    await wait_until(lambda: device.state == DeviceState.IDLE and len(states) >= 4)
+    device.stop()
+    await asyncio.wait_for(runner, 5)
+
+    assert states == [
+        DeviceState.IDLE,
+        DeviceState.CONNECTING,
+        DeviceState.IN_CALL,
+        DeviceState.IDLE,
+        DeviceState.STOPPED,
+    ]
+    steps = api.steps()
+    assert steps[:2] == ["mint", "open"]
+    assert steps[-1] == "end"
+    assert {"connect", "poll", "answer"} <= set(steps)
+    for call in api.calls:
+        assert "Origin" not in call.headers
+    # The wake-word engine is never fed during a call.
+    assert DeviceState.IN_CALL not in ptt.fed_in and DeviceState.CONNECTING not in ptt.fed_in
+    # Earcons: the wake tone first, the end tone after the call.
+    played = device._audio.played  # type: ignore[union-attr]
+    assert np.array_equal(played[0], earcon.wake())
+    assert np.array_equal(played[-1], earcon.end())
+
+
+async def test_talk_returns_the_end_reason_and_ends_the_session(api):
+    device = make_device(api)
+    result = await asyncio.wait_for(device.talk(), 5)
+    assert result.reason == EndReason.AGENT_ENDED
+    assert api.ended == 1
+
+
+async def test_ice_failing_mid_call_ends_the_session_and_does_not_resume(api):
+    class IceFails(ScriptedConnection):
+        ending = "ice_failed"
+
+    device = make_device(api, IceFails)
+    result = await asyncio.wait_for(device.talk(), 5)
+    assert result.reason == EndReason.CONNECTION_LOST
+    assert api.ended == 1
+    assert api.count("mint") == 1 and api.count("open") == 1  # no second attempt
+
+
+async def test_transient_mint_failures_back_off_and_retry(api):
+    api.mint_responses = [
+        (503, {"code": "service_unavailable", "message": "try later"}),
+        (429, {"code": "too_many_requests", "message": "slow down"}),
+        (201, None),
+    ]
+    delays: list[float] = []
+
+    async def record(seconds: float) -> None:
+        delays.append(seconds)
+
+    device = make_device(
+        api, sleep=record, backoff=Backoff(1.0, 30.0, rng=random.Random(0)), connect_attempts=4
+    )
+    session = await device.connect_with_retry()
+    await session.end()
+    assert api.count("mint") == 3
+    assert len(delays) == 2
+    assert 0.5 <= delays[0] <= 1.0 and 1.0 <= delays[1] <= 2.0  # 1 s, then 2 s, jittered
+
+
+async def test_retries_stop_after_the_last_attempt(api):
+    api.mint_responses = [(503, {"code": "service_unavailable", "message": "down"})]
+    device = make_device(api, connect_attempts=3)
+    with pytest.raises(RoarkApiError) as caught:
+        await device.connect_with_retry()
+    assert caught.value.code == "service_unavailable"
+    assert api.count("mint") == 3
+
+
+@pytest.mark.parametrize(
+    ("status", "code"),
+    [
+        (403, "forbidden"),
+        (403, "NOT_ENABLED"),
+        (401, "unauthorized"),
+        (402, "insufficient_credits"),
+        (402, "spend_cap_reached"),
+        (404, "resource_not_found"),
+    ],
+)
+async def test_non_retryable_refusals_are_never_retried(api, status, code):
+    api.mint_responses = [(status, {"code": code, "message": "refused"})]
+    device = make_device(api, connect_attempts=5)
+    with pytest.raises(RoarkApiError):
+        await device.connect_with_retry()
+    assert api.count("mint") == 1
+
+
+async def test_a_configuration_refusal_stops_the_run_loop(api):
+    api.mint_responses = [
+        (403, {"code": "forbidden", "message": "Device sessions are not enabled for this project."})
+    ]
+    ptt = PushToTalk()
+    device = make_device(api, wake_word=ptt)
+    runner = asyncio.create_task(device.run())
+    await asyncio.sleep(0.05)
+    ptt.press()
+    with pytest.raises(RoarkApiError) as caught:
+        await asyncio.wait_for(runner, 5)
+    assert caught.value.code == "forbidden"
+    assert api.count("mint") == 1
+    assert device.state == DeviceState.STOPPED
+
+
+async def test_a_billing_refusal_goes_back_to_idle_without_retrying(api):
+    api.mint_responses = [(402, {"code": "insufficient_credits", "message": "Add credit."})]
+    ptt = PushToTalk()
+    device = make_device(api, wake_word=ptt)
+    runner = asyncio.create_task(device.run())
+    await asyncio.sleep(0.05)
+    ptt.press()
+    await wait_until(lambda: api.count("mint") == 1)
+    await wait_until(lambda: device.state == DeviceState.IDLE)
+    await asyncio.sleep(0.2)
+    assert api.count("mint") == 1  # not retried
+    played = device._audio.played  # type: ignore[union-attr]
+    assert np.array_equal(played[-1], earcon.error())
+    # The next press is a new request, and tries again.
+    api.mint_responses = [(201, None)]
+    ptt.press()
+    await wait_until(lambda: api.ended == 1)
+    device.stop()
+    await asyncio.wait_for(runner, 5)
+    assert api.count("mint") == 2
+
+
+def test_backoff_grows_and_caps():
+    backoff = Backoff(1.0, 8.0, rng=random.Random(1))
+    caps = [1, 2, 4, 8, 8, 8]
+    for attempt, cap in enumerate(caps, start=1):
+        delay = backoff.delay(attempt)
+        assert cap / 2 <= delay <= cap
+    assert backoff.delay(1, retry_after=5) == 5
+    assert backoff.delay(1, retry_after=500) == 8
+
+
+def test_credentials_are_required():
+    from roark_device import ConfigError
+
+    with pytest.raises(ConfigError):
+        RoarkDevice(api_key="", agent_id="a")
+    with pytest.raises(ConfigError):
+        RoarkDevice(api_key="k", agent_id="")

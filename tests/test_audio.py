@@ -87,3 +87,32 @@ def test_sounddevice_audio_imports_without_portaudio():
     audio = SoundDeviceAudio(input_device="USB", output_device=1)
     assert isinstance(audio, AudioIO)
     assert not audio.is_playing
+
+
+async def test_memory_audio_is_not_playing_through_silence():
+    audio = MemoryAudio()
+    audio.play(np.zeros(1600, dtype=np.int16), 16_000)  # 100 ms of the agent's silence
+    assert not audio.is_playing
+    loud = (np.sin(np.arange(1600) / 3) * 8000).astype(np.int16)
+    audio.play(loud, 16_000)
+    assert audio.is_playing
+
+
+def test_sounddevice_audio_counts_only_audible_playback():
+    from roark_device.audio.sounddevice_io import SoundDeviceAudio
+
+    audio = SoundDeviceAudio(output_rate=16_000, echo_tail_secs=0.0)
+    audio.play(np.zeros(320, dtype=np.int16), 16_000)
+    assert not audio.is_playing  # silence queued is not the agent speaking
+    loud = (np.sin(np.arange(320) / 3) * 8000).astype(np.int16)
+    audio.play(loud, 16_000)
+    audio.play(np.zeros(640, dtype=np.int16), 16_000)
+    assert audio.is_playing
+    out = bytearray(640)  # one 20 ms block of the output stream
+    audio._on_output(out, 320, None, None)  # the leading silence
+    assert audio.is_playing
+    audio._on_output(out, 320, None, None)  # the speech
+    assert not audio.is_playing  # only silence left in the buffer
+    audio.play(loud, 16_000)
+    audio.clear_playback()
+    assert not audio.is_playing

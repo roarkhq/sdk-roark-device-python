@@ -15,6 +15,8 @@ import tempfile
 import urllib.request
 from pathlib import Path
 
+from roark_device.errors import WakeWordError
+
 logger = logging.getLogger(__name__)
 
 RELEASE_URL = "https://github.com/dscripka/openWakeWord/releases/download/v0.5.1"
@@ -69,11 +71,9 @@ def ensure_model(filename: str, directory: Path | None = None, *, download: bool
             raise RuntimeError(f"{path} does not match its checksum; delete it to download again")
         return path
     if expected is None:
-        raise FileNotFoundError(
-            f"{path} not found, and it is not a model this package can download"
-        )
+        raise WakeWordError(f"{path} not found, and it is not a model this package can download")
     if not download:
-        raise FileNotFoundError(f"{path} not found; run: roark-device download-models")
+        raise WakeWordError(f"{path} not found; run: roark-device download-models")
     directory.mkdir(parents=True, exist_ok=True)
     url = f"{RELEASE_URL}/{filename}"
     logger.info("Downloading %s", url)
@@ -101,10 +101,22 @@ def resolve_wake_word(
     path = Path(name_or_path).expanduser()
     if path.suffix == ".onnx" and path.exists():
         return path
+    raise WakeWordError(unknown_wake_word(name_or_path))
+
+
+def unknown_wake_word(name: str) -> str:
     known = ", ".join(sorted(WAKE_WORDS))
-    raise FileNotFoundError(
-        f"wake word {name_or_path!r} is neither one of {known} nor an existing .onnx file"
-    )
+    return f"wake word {name!r} is neither one of {known} nor an existing .onnx file"
+
+
+def check_wake_word(name_or_path: str) -> None:
+    """Refuse a wake word that resolve_wake_word would refuse, without downloading anything."""
+    if name_or_path in WAKE_WORDS:
+        return
+    path = Path(name_or_path).expanduser()
+    if path.suffix == ".onnx" and path.exists():
+        return
+    raise WakeWordError(unknown_wake_word(name_or_path))
 
 
 def download_all(wake_words: list[str] | None = None, directory: Path | None = None) -> list[Path]:

@@ -11,17 +11,22 @@ import asyncio
 
 import numpy as np
 
-from roark_device.audio.base import FRAME_MS, FRAME_SAMPLES, SAMPLE_RATE, Pcm
+from roark_device.audio.base import FRAME_MS, FRAME_SAMPLES, SAMPLE_RATE, Pcm, is_audible
 from roark_device.audio.resample import Resampler
 
 
 class MemoryAudio:
-    def __init__(self, mic: Pcm | None = None, *, realtime: bool = False) -> None:
+    def __init__(
+        self, mic: Pcm | None = None, *, realtime: bool = False, echo_tail_secs: float = 0.0
+    ) -> None:
         self._mic = np.zeros(0, dtype=np.int16) if mic is None else mic.astype(np.int16)
         self._pos = 0
         self.realtime = realtime
+        # Like SoundDeviceAudio's: how long "playing" lasts after the last audible sound.
+        self.echo_tail_secs = echo_tail_secs
         self.played: list[Pcm] = []
-        self._playing_until = 0.0
+        self._queued_until = 0.0  # the end of everything queued for the speaker
+        self._playing_until = 0.0  # the end of its last audible chunk
         self.started = False
 
     def feed(self, pcm: Pcm) -> None:
@@ -58,10 +63,13 @@ class MemoryAudio:
             pcm = Resampler(sample_rate, SAMPLE_RATE)(pcm)
         self.played.append(pcm)
         loop = asyncio.get_event_loop()
-        start = max(loop.time(), self._playing_until)
-        self._playing_until = start + pcm.size / SAMPLE_RATE
+        start = max(loop.time(), self._queued_until)
+        self._queued_until = start + pcm.size / SAMPLE_RATE
+        if is_audible(pcm):
+            self._playing_until = self._queued_until
 
     def clear_playback(self) -> None:
+        self._queued_until = 0.0
         self._playing_until = 0.0
 
     @property
@@ -70,4 +78,4 @@ class MemoryAudio:
             now = asyncio.get_running_loop().time()
         except RuntimeError:
             return False
-        return now < self._playing_until
+        return now < self._playing_until + self.echo_tail_secs

@@ -54,7 +54,12 @@ class AudioIO(Protocol):
 
     @property
     def is_playing(self) -> bool:
-        """Whether the speaker is playing, or stopped too recently for its echo to have died out."""
+        """Whether the speaker is playing sound, or stopped too recently for its echo to die out.
+
+        Silence does not count: the agent's track keeps sending frames between
+        utterances, and half-duplex must not mute the microphone for those. See
+        ``is_audible``.
+        """
         ...
 
 
@@ -69,6 +74,15 @@ def dbfs(frame: Pcm) -> float:
     """Level in dB relative to full scale; -96 for digital silence."""
     level = rms(frame)
     return -96.0 if level < 1 else float(20 * np.log10(level / 32768.0))
+
+
+# Quieter than this is silence. The agent's WebRTC track sends a frame every 20 ms
+# whether or not the agent is talking; only audible frames mean it is.
+AUDIBLE_DBFS = -60.0
+
+
+def is_audible(frame: Pcm) -> bool:
+    return dbfs(frame) > AUDIBLE_DBFS
 
 
 def silence(samples: int = FRAME_SAMPLES) -> Pcm:

@@ -226,3 +226,31 @@ def test_entries_fit_the_agent_configs_device_tool_schema(registry):
         "timeoutMs": 10000,
         "changesData": True,
     }
+
+
+async def test_each_answer_is_logged_with_its_duration(caplog):
+    import logging
+
+    from roark_device.tools import ToolCallListener
+
+    registry = ToolRegistry()
+
+    @registry.tool
+    def ping() -> str:
+        """Pong."""
+        return "pong"
+
+    sent: list = []
+    listener = ToolCallListener(registry, sent.append)
+    with caplog.at_level(logging.INFO, logger="roark_device.tools"):
+        listener.on_message({"type": "tool_call_request", "id": "c9", "name": "ping"})
+        for _ in range(50):
+            if sent:
+                break
+            await asyncio.sleep(0.01)
+    lines = [r.getMessage() for r in caplog.records]
+    assert "Agent called device tool ping (call c9)" in lines
+    assert any(
+        line.startswith("Device tool ping answered after ") and "(call c9)" in line
+        for line in lines
+    )

@@ -15,6 +15,8 @@ The agent itself runs on Roark. The device supplies the microphone, the speaker 
 
 ## Quickstart (Raspberry Pi OS, Pi 4 or 5)
 
+roark-device needs **Python 3.11 or newer**. Raspberry Pi OS Bookworm ships 3.11. On macOS the built-in `python3` is 3.9, and pip there only says "No matching distribution found", so install a newer Python first (`brew install python@3.12`, or `uv python install 3.12`) and point pipx at it (`pipx install --python python3.12 ...`).
+
 ```bash
 sudo apt install -y libportaudio2 pipx
 pipx install 'roark-device[wakeword]'
@@ -61,7 +63,7 @@ If Roark refuses the call, `run` prints one line saying why and what to do, for 
 Roark refused the call (HTTP 403 forbidden): Device sessions are not enabled for this project. Device sessions may not be enabled for this project yet; ask Roark to turn them on.
 ```
 
-To end a call, say "goodbye" or "stop listening", or stay silent for 30 seconds. The call also ends when the agent ends it.
+To end a call, say "goodbye" or "stop listening", or stay silent for 30 seconds. The call also ends when the agent ends it. A stop phrase hangs up at once, so the agent does not get to say goodbye back.
 
 ### Hardware
 

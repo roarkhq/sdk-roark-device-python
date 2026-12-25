@@ -36,6 +36,7 @@ import inspect
 import json
 import logging
 import re
+import time
 import types
 import typing
 from collections.abc import Callable, Iterable
@@ -356,11 +357,26 @@ class ToolCallListener:
         return True
 
     async def _answer(self, request: dict[str, Any]) -> None:
+        started = time.monotonic()
         reply = await self._registry.dispatch(request)
+        took_ms = round((time.monotonic() - started) * 1000)
         if self._closed:
             return
         if "error" in reply:
-            logger.info("Device tool %s answered an error: %s", request.get("name"), reply["error"])
+            logger.info(
+                "Device tool %s answered an error after %d ms (call %s): %s",
+                request.get("name"),
+                took_ms,
+                request.get("id"),
+                reply["error"],
+            )
+        else:
+            logger.info(
+                "Device tool %s answered after %d ms (call %s)",
+                request.get("name"),
+                took_ms,
+                request.get("id"),
+            )
         try:
             self._send(reply)
         except Exception as e:
@@ -486,7 +502,8 @@ def schema_of(function: ToolFunction, param_docs: dict[str, str] | None = None) 
         if param.name in docs and "description" not in prop:
             prop["description"] = docs[param.name]
         if param.default is not param.empty:
-            if _json_safe(param.default):
+            # A None default says nothing the agent can use ("null means leave it out").
+            if param.default is not None and _json_safe(param.default):
                 prop["default"] = (
                     param.default.value if isinstance(param.default, enum.Enum) else param.default
                 )

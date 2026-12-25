@@ -1,0 +1,165 @@
+"""Device configuration: one ``roark-device.toml`` plus environment variables.
+
+The API key and agent come from ``ROARK_API_KEY`` and ``ROARK_AGENT_ID``. Keep the
+key in the environment (or a systemd ``EnvironmentFile`` readable only by the
+service), not in the TOML file. Everything else has a default.
+
+Lookup order for the file: ``--config``, ``$ROARK_DEVICE_CONFIG``,
+``./roark-device.toml``, ``~/.config/roark-device/roark-device.toml``,
+``/etc/roark-device/roark-device.toml``. Environment variables win over the file.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import os
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from roark_device.errors import ConfigError
+from roark_device.signaling import DEFAULT_BASE_URL
+from roark_device.wakeword.models import DEFAULT_WAKE_WORD
+
+CONFIG_FILENAME = "roark-device.toml"
+
+DEFAULT_STOP_PHRASES: tuple[str, ...] = ("stop listening", "goodbye", "hang up", "that's all")
+
+
+def config_paths() -> list[Path]:
+    paths = [Path.cwd() / CONFIG_FILENAME]
+    xdg = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    paths.append(Path(xdg) / "roark-device" / CONFIG_FILENAME)
+    paths.append(Path("/etc/roark-device") / CONFIG_FILENAME)
+    return paths
+
+
+@dataclass
+class DeviceConfig:
+    api_key: str | None = None
+    agent_id: str | None = None
+    base_url: str = DEFAULT_BASE_URL
+    # The Roark app, for a link to each conversation. Known for the public API; set it
+    # when base_url points elsewhere, or no link is printed.
+    app_url: str | None = None
+
+    # "hey_jarvis" (or another pre-trained openWakeWord name), a path to an .onnx model,
+    # "push-to-talk", or "porcupine".
+    wake_word: str = DEFAULT_WAKE_WORD
+    wake_threshold: float = 0.5
+    # Push-to-talk on a GPIO pin (BCM) in addition to, or instead of, the keyboard.
+    push_to_talk_gpio: int | None = None
+    porcupine_access_key: str | None = None
+    porcupine_keywords: list[str] = field(default_factory=lambda: ["porcupine"])
+
+    input_device: int | str | None = None
+    output_device: int | str | None = None
+    input_rate: int | None = None
+    output_rate: int | None = None
+
+    # The microphone sends silence while the agent speaks. Turn off only with echo
+    # cancellation or a headset, or the agent will hear itself.
+    half_duplex: bool = True
+    echo_cancellation: bool = False
+    earcons: bool = True
+
+    # End the call after this long with nobody speaking (neither side).
+    silence_timeout_secs: float = 30.0
+    # End any call after this long.
+    max_call_secs: float = 600.0
+    # Saying one of these ends the call (matched on the agent's transcript of you).
+    stop_phrases: list[str] = field(default_factory=lambda: list(DEFAULT_STOP_PHRASES))
+
+    # Reconnect: tries per wake, and the backoff between them.
+    connect_attempts: int = 4
+    backoff_initial_secs: float = 1.0
+    backoff_max_secs: float = 30.0
+
+    log_level: str = "INFO"
+
+    source: Path | None = None
+
+    def require_credentials(self) -> tuple[str, str]:
+        if not self.api_key:
+            raise ConfigError("No API key: set ROARK_API_KEY (an API key with conversation:start).")
+        if not self.agent_id:
+            raise ConfigError("No agent: set ROARK_AGENT_ID or pass --agent <id>.")
+        return self.api_key, self.agent_id
+
+
+_ENV: dict[str, str] = {
+    "ROARK_API_KEY": "api_key",
+    "ROARK_AGENT_ID": "agent_id",
+    "ROARK_BASE_URL": "base_url",
+    "ROARK_WAKE_WORD": "wake_word",
+    "PICOVOICE_ACCESS_KEY": "porcupine_access_key",
+}
+
+
+def _coerce(name: str, value: Any, kind: Any) -> Any:
+    text = str(kind)
+    if value is None:
+        return None
+    if name in ("input_device", "output_device"):
+        if isinstance(value, int) or (isinstance(value, str) and value.isdigit()):
+            return int(value)
+        if isinstance(value, str):
+            return value
+    elif text.startswith("bool"):
+        if isinstance(value, bool):
+            return value
+    elif text.startswith("float"):
+        if isinstance(value, int | float) and not isinstance(value, bool):
+            return float(value)
+    elif text.startswith("int"):
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+    elif text.startswith("list"):
+        if isinstance(value, list) and all(isinstance(v, str) for v in value):
+            return value
+    elif text.startswith("str"):
+        if isinstance(value, str):
+            return value
+    raise ConfigError(f"{name}: {value!r} is not a valid value")
+
+
+def load_config(path: str | Path | None = None, **overrides: Any) -> DeviceConfig:
+    """Read the TOML file (if any), then the environment, then ``overrides`` (None skipped)."""
+    explicit = path or os.environ.get("ROARK_DEVICE_CONFIG")
+    chosen: Path | None = None
+    if explicit:
+        chosen = Path(explicit).expanduser()
+        if not chosen.exists():
+            raise ConfigError(f"Config file {chosen} not found")
+    else:
+        chosen = next((p for p in config_paths() if p.exists()), None)
+
+    values: dict[str, Any] = {}
+    if chosen is not None:
+        try:
+            raw = tomllib.loads(chosen.read_text())
+        except (OSError, tomllib.TOMLDecodeError) as e:
+            raise ConfigError(f"Cannot read {chosen}: {e}") from e
+        # Accept both a flat file and one with a [device] table.
+        table = raw.get("device", raw)
+        if not isinstance(table, dict):
+            raise ConfigError(f"{chosen}: [device] must be a table")
+        values.update(table)
+
+    for env, name in _ENV.items():
+        if os.environ.get(env):
+            values[name] = os.environ[env]
+    values.update({k: v for k, v in overrides.items() if v is not None})
+
+    fields = {f.name: f for f in dataclasses.fields(DeviceConfig) if f.name != "source"}
+    unknown = sorted(set(values) - set(fields))
+    if unknown:
+        raise ConfigError(f"Unknown setting(s): {', '.join(unknown)}")
+    config = DeviceConfig(
+        **{name: _coerce(name, value, fields[name].type) for name, value in values.items()}
+    )
+    config.source = chosen
+    if config.connect_attempts < 1:
+        raise ConfigError("connect_attempts must be at least 1")
+    return config

@@ -1,0 +1,386 @@
+"""One call, from the joined WebRTC connection to its end: audio both ways, events, the end.
+
+A call ends at the first of:
+
+- the agent's ``ended`` event, or the session reading ENDED or FAILED;
+- the person saying a stop phrase (matched on the agent's transcript of them);
+- nobody speaking for ``silence_timeout_secs``, or the call reaching ``max_call_secs``;
+- the connection failing (ICE or DTLS). A dropped call is never resumed: the
+  device ends the session and goes back to listening for the wake word;
+- ``Call.stop()``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import fractions
+import inspect
+import logging
+import re
+import time
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+import numpy as np
+
+from roark_device.audio.base import FRAME_SAMPLES, SAMPLE_RATE, AudioIO, Pcm, dbfs, silence
+from roark_device.audio.resample import Resampler, frame_to_mono
+from roark_device.events import (
+    AgentEvent,
+    EndedEvent,
+    ErrorEvent,
+    TranscriptEvent,
+    parse_agent_event,
+)
+from roark_device.signaling import DeviceSession
+from roark_device.tools import ToolCallListener, ToolRegistry
+
+logger = logging.getLogger(__name__)
+
+WEBRTC_RATE = 48_000
+_WEBRTC_FRAME = WEBRTC_RATE * 20 // 1000
+
+# The offerer treats a peer without a ping for 3 s as gone; the browser pings every second.
+PING_INTERVAL_SECS = 1.0
+CONNECT_TIMEOUT_SECS = 15.0
+STATUS_POLL_SECS = 2.0
+# Microphone level above which someone is taken to be speaking.
+SPEECH_DBFS = -45.0
+# How long to let the agent's last words play out after it ends the call.
+DRAIN_SECS = 4.0
+
+EventCallback = Callable[[AgentEvent], Awaitable[None] | None]
+
+
+class EndReason:
+    AGENT_ENDED = "agent_ended"
+    SESSION_ENDED = "session_ended"
+    STOP_PHRASE = "stop_phrase"
+    SILENCE_TIMEOUT = "silence_timeout"
+    MAX_DURATION = "max_duration"
+    CONNECTION_LOST = "connection_lost"
+    CONNECT_TIMEOUT = "connect_timeout"
+    STOPPED = "stopped"
+    ERROR = "error"
+
+
+@dataclass(frozen=True)
+class CallResult:
+    reason: str
+    session_id: str
+    duration_secs: float
+    connected: bool
+    detail: str | None = None
+    # The conversation's id, and its transcript in the Roark app when that is known.
+    conversation_id: str | None = None
+    url: str | None = None
+
+    @property
+    def ok(self) -> bool:
+        """The call came up and ended normally (not dropped, timed out or failed)."""
+        return self.connected and self.reason not in (
+            EndReason.CONNECTION_LOST,
+            EndReason.CONNECT_TIMEOUT,
+            EndReason.ERROR,
+        )
+
+
+def _mic_track_class() -> type:
+    from aiortc.mediastreams import MediaStreamError, MediaStreamTrack
+
+    class MicTrack(MediaStreamTrack):
+        """The microphone as the call's outgoing audio, paced at 20 ms frames of 48 kHz."""
+
+        kind = "audio"
+
+        def __init__(self) -> None:
+            super().__init__()
+            # About 100 ms of slack; older audio is dropped so latency cannot build up.
+            self._queue: asyncio.Queue[Pcm] = asyncio.Queue(maxsize=5)
+            self._up = Resampler(SAMPLE_RATE, WEBRTC_RATE)
+            self._pending = np.zeros(0, dtype=np.int16)
+            self._start: float | None = None
+            self._timestamp = 0
+
+        def push(self, frame: Pcm) -> None:
+            if self._queue.full():
+                self._queue.get_nowait()
+            self._queue.put_nowait(frame)
+
+        async def recv(self) -> Any:
+            import av
+
+            if self.readyState != "live":
+                raise MediaStreamError
+            if self._start is None:
+                self._start = time.monotonic()
+            else:
+                self._timestamp += _WEBRTC_FRAME
+                wait = self._start + self._timestamp / WEBRTC_RATE - time.monotonic()
+                if wait > 0:
+                    await asyncio.sleep(wait)
+            while self._pending.size < _WEBRTC_FRAME and not self._queue.empty():
+                self._pending = np.concatenate((self._pending, self._up(self._queue.get_nowait())))
+            if self._pending.size >= _WEBRTC_FRAME:
+                data = self._pending[:_WEBRTC_FRAME]
+                self._pending = self._pending[_WEBRTC_FRAME:]
+            else:
+                data = np.zeros(_WEBRTC_FRAME, dtype=np.int16)
+            frame = av.AudioFrame.from_ndarray(data.reshape(1, -1), format="s16", layout="mono")
+            frame.sample_rate = WEBRTC_RATE
+            frame.pts = self._timestamp
+            frame.time_base = fractions.Fraction(1, WEBRTC_RATE)
+            return frame
+
+    return MicTrack
+
+
+_WORDS = re.compile(r"[^\w' ]+")
+
+
+def _normalise(text: str) -> str:
+    return " ".join(_WORDS.sub(" ", text.lower()).split())
+
+
+def matches_stop_phrase(text: str, phrases: Sequence[str]) -> bool:
+    """Whether a final user transcript asks to hang up: it is, or ends with, a stop phrase."""
+    said = _normalise(text)
+    if not said:
+        return False
+    for phrase in phrases:
+        wanted = _normalise(phrase)
+        if wanted and (said == wanted or said.endswith(" " + wanted)):
+            return True
+    return False
+
+
+class Call:
+    def __init__(
+        self,
+        session: DeviceSession,
+        audio: AudioIO,
+        *,
+        tools: ToolRegistry | None = None,
+        on_event: EventCallback | None = None,
+        half_duplex: bool = True,
+        silence_timeout_secs: float = 30.0,
+        max_call_secs: float = 600.0,
+        stop_phrases: Sequence[str] = (),
+        connect_timeout_secs: float = CONNECT_TIMEOUT_SECS,
+        status_poll_secs: float = STATUS_POLL_SECS,
+        speech_dbfs: float = SPEECH_DBFS,
+        mic_track_factory: Callable[[], Any] | None = None,
+    ) -> None:
+        self.session = session
+        self.audio = audio
+        self.tools = tools or ToolRegistry()
+        self.on_event = on_event
+        self.half_duplex = half_duplex
+        self.silence_timeout_secs = silence_timeout_secs
+        self.max_call_secs = max_call_secs
+        self.stop_phrases = list(stop_phrases)
+        self.connect_timeout_secs = connect_timeout_secs
+        self.status_poll_secs = status_poll_secs
+        self.speech_dbfs = speech_dbfs
+        self._mic_track_factory = mic_track_factory or _mic_track_class()
+
+        self._done = asyncio.Event()
+        self._connected = asyncio.Event()
+        self._reason: str | None = None
+        self._detail: str | None = None
+        self._last_activity = 0.0
+        self._tasks: list[asyncio.Task[Any]] = []
+        self._listener: ToolCallListener | None = None
+
+    @property
+    def connected(self) -> bool:
+        return self._connected.is_set()
+
+    def stop(self, reason: str = EndReason.STOPPED) -> None:
+        self._finish(reason)
+
+    def _finish(self, reason: str, detail: str | None = None) -> None:
+        if self._reason is None:
+            self._reason = reason
+            self._detail = detail
+            logger.info(
+                "Call %s ending: %s%s",
+                self.session.session_id,
+                reason,
+                f" ({detail})" if detail else "",
+            )
+        self._done.set()
+
+    def _touch(self) -> None:
+        self._last_activity = time.monotonic()
+
+    async def run(self) -> CallResult:
+        conn = self.session.connection
+        started = time.monotonic()
+        self._touch()
+        self._listener = ToolCallListener(self.tools, conn.send_app_message)
+        mic = self._mic_track_factory()
+
+        async def on_message(_: Any, message: Any) -> None:
+            await self._on_message(message)
+
+        async def on_connected(_: Any) -> None:
+            if not self._connected.is_set():
+                logger.info("Call %s connected", self.session.session_id)
+            self._connected.set()
+            self._touch()
+
+        async def on_lost(_: Any) -> None:
+            self._finish(EndReason.CONNECTION_LOST, "the WebRTC connection dropped")
+
+        conn.add_event_handler("app-message", on_message)
+        conn.add_event_handler("connected", on_connected)
+        for state in ("disconnected", "closed", "failed"):
+            conn.add_event_handler(state, on_lost)
+
+        try:
+            await conn.connect()
+            conn.replace_audio_track(mic)
+            self._tasks = [
+                asyncio.create_task(self._send_microphone(mic), name="roark-mic"),
+                asyncio.create_task(self._play_agent(conn), name="roark-speaker"),
+                asyncio.create_task(self._ping(conn), name="roark-ping"),
+                asyncio.create_task(self._watch(started), name="roark-watch"),
+                asyncio.create_task(self._poll_status(), name="roark-status"),
+            ]
+            await self._done.wait()
+            if self._reason == EndReason.AGENT_ENDED:
+                await self._drain_playback()
+        except Exception as e:
+            logger.exception("Call %s failed", self.session.session_id)
+            self._finish(EndReason.ERROR, f"{type(e).__name__}: {e}")
+        finally:
+            await self._close(conn, mic)
+        return CallResult(
+            reason=self._reason or EndReason.ERROR,
+            session_id=self.session.session_id,
+            duration_secs=time.monotonic() - started,
+            connected=self._connected.is_set(),
+            detail=self._detail,
+            conversation_id=self.session.conversation_id,
+        )
+
+    async def _close(self, conn: Any, mic: Any) -> None:
+        for task in self._tasks:
+            task.cancel()
+        for task in self._tasks:
+            with contextlib.suppress(BaseException):
+                await task
+        if self._listener is not None:
+            await self._listener.close()
+        with contextlib.suppress(Exception):
+            mic.stop()
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(conn.disconnect(), 5.0)
+
+    async def _drain_playback(self) -> None:
+        deadline = time.monotonic() + DRAIN_SECS
+        while self.audio.is_playing and time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
+
+    # --- data channel ---------------------------------------------------------------------------
+
+    async def _on_message(self, message: Any) -> None:
+        if self._listener is not None and self._listener.on_message(message):
+            return
+        event = parse_agent_event(message)
+        if event is None:
+            return
+        if isinstance(event, TranscriptEvent):
+            if event.is_user:
+                self._touch()
+                if event.final and matches_stop_phrase(event.text, self.stop_phrases):
+                    self._finish(EndReason.STOP_PHRASE, event.text)
+        elif isinstance(event, EndedEvent):
+            self._finish(EndReason.AGENT_ENDED, event.reason)
+        elif isinstance(event, ErrorEvent):
+            logger.warning(
+                "Agent error on call %s: %s %s", self.session.session_id, event.code, event.message
+            )
+        if self.on_event is not None:
+            try:
+                result = self.on_event(event)
+                if inspect.isawaitable(result):
+                    await result
+            except Exception:
+                logger.exception("on_event callback failed")
+
+    async def _ping(self, conn: Any) -> None:
+        # The offerer watches for this exact text, so it goes out raw, not as JSON.
+        while True:
+            channel = getattr(conn, "_data_channel", None)
+            if channel is not None and getattr(channel, "readyState", None) == "open":
+                with contextlib.suppress(Exception):
+                    channel.send("ping")
+            await asyncio.sleep(PING_INTERVAL_SECS)
+
+    # --- audio ----------------------------------------------------------------------------------
+
+    async def _send_microphone(self, mic: Any) -> None:
+        self.audio.drain_input()
+        quiet = silence(FRAME_SAMPLES)
+        while True:
+            frame = await self.audio.read()
+            if self.half_duplex and self.audio.is_playing:
+                # Whatever the microphone hears now is mostly the agent itself.
+                mic.push(quiet)
+                continue
+            if dbfs(frame) > self.speech_dbfs:
+                self._touch()
+            mic.push(frame)
+
+    async def _play_agent(self, conn: Any) -> None:
+        track = None
+        while track is None:
+            track = conn.audio_input_track()
+            if track is None:
+                await asyncio.sleep(0.1)
+        while True:
+            try:
+                frame = await track.recv()
+            except Exception as e:
+                if not self._done.is_set():
+                    logger.debug("Agent audio stopped: %s", e)
+                    self._finish(EndReason.CONNECTION_LOST, "the agent's audio track ended")
+                return
+            if frame is None:
+                continue
+            pcm, rate = frame_to_mono(frame)
+            if pcm.size and dbfs(pcm) > -60:
+                self._touch()
+            self.audio.play(pcm, rate)
+
+    # --- watchdogs ------------------------------------------------------------------------------
+
+    async def _watch(self, started: float) -> None:
+        while not self._done.is_set():
+            await asyncio.sleep(0.25)
+            now = time.monotonic()
+            if not self._connected.is_set():
+                if now - started > self.connect_timeout_secs:
+                    self._finish(EndReason.CONNECT_TIMEOUT, "the WebRTC connection did not come up")
+                continue
+            if now - started > self.max_call_secs:
+                self._finish(EndReason.MAX_DURATION)
+            elif self.audio.is_playing:
+                self._touch()
+            elif now - self._last_activity > self.silence_timeout_secs:
+                self._finish(EndReason.SILENCE_TIMEOUT)
+
+    async def _poll_status(self) -> None:
+        while not self._done.is_set():
+            await asyncio.sleep(self.status_poll_secs)
+            try:
+                status = await self.session.status()
+            except Exception as e:
+                logger.debug("Polling session %s failed: %s", self.session.session_id, e)
+                continue
+            if status in ("ENDED", "FAILED"):
+                self._finish(EndReason.SESSION_ENDED, status)

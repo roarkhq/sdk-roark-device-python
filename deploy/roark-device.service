@@ -1,0 +1,44 @@
+# systemd unit for roark-device: listens for the wake word from boot.
+#
+# Install (as the user that owns the audio devices, here "pi"):
+#   pipx install 'roark-device[wakeword]'
+#   sudo install -d -m 755 /etc/roark-device
+#   sudo install -m 644 roark-device.toml.example /etc/roark-device/roark-device.toml
+#   sudo install -m 600 -o pi roark-device.env.example /etc/roark-device/roark-device.env
+#   sudo $EDITOR /etc/roark-device/roark-device.env       # ROARK_API_KEY, ROARK_AGENT_ID
+#   sudo install -m 644 roark-device.service /etc/systemd/system/roark-device.service
+#   sudo systemctl daemon-reload && sudo systemctl enable --now roark-device
+#   journalctl -u roark-device -f
+#
+# Change User= and the ExecStart path if you installed as another user. pipx puts the
+# command in ~/.local/bin of the user that ran it.
+
+[Unit]
+Description=Roark voice agent (wake word, WebRTC)
+Documentation=https://github.com/roarkhq/sdk-roark-device-python
+Wants=network-online.target sound.target
+After=network-online.target sound.target
+
+[Service]
+Type=simple
+User=pi
+Group=audio
+SupplementaryGroups=audio gpio
+EnvironmentFile=/etc/roark-device/roark-device.env
+ExecStart=/home/pi/.local/bin/roark-device run --config /etc/roark-device/roark-device.toml
+Restart=on-failure
+RestartSec=5
+# Exit 78 is a configuration problem (no key, device sessions not enabled, a bad
+# agent id). Restarting cannot fix it, so systemd leaves the service stopped.
+RestartPreventExitStatus=78
+# The models are cached here on first start.
+Environment=XDG_CACHE_HOME=/home/pi/.cache
+# Hardening that leaves audio and the network alone.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/pi/.cache
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

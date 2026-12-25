@@ -1,0 +1,346 @@
+"""``roark-device``: run your agent on this device, and check the hardware.
+
+roark-device run --agent <agent id>        wake word → call → back to listening
+roark-device run --push-to-talk            press Enter instead of a wake word
+roark-device test-mic                      levels, a 3 s record and playback
+roark-device devices                       the audio devices PortAudio sees
+roark-device download-models               fetch the wake-word models ahead of time
+roark-device tools myapp.tools:device      print registered tools as JSON schemas
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import contextlib
+import importlib
+import json
+import logging
+import signal
+import sys
+import time
+from typing import Any
+
+import numpy as np
+
+from roark_device._version import __version__
+from roark_device.config import DeviceConfig, load_config
+from roark_device.errors import ConfigError, RoarkApiError, RoarkDeviceError
+
+logger = logging.getLogger("roark_device")
+
+# sysexits EX_CONFIG: the systemd unit does not restart on it, since a restart cannot help.
+EXIT_CONFIG = 78
+
+
+def _setup_logging(level: str) -> None:
+    logging.basicConfig(
+        level=getattr(logging, level.upper(), logging.INFO),
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+    # pipecat logs through loguru at DEBUG; keep it to warnings unless asked.
+    try:
+        from loguru import logger as loguru_logger
+
+        loguru_logger.remove()
+        loguru_logger.add(sys.stderr, level="DEBUG" if level.upper() == "DEBUG" else "WARNING")
+    except ImportError:
+        pass
+
+
+def build_audio(config: DeviceConfig) -> Any:
+    from roark_device.audio.sounddevice_io import SoundDeviceAudio
+
+    echo = None
+    if config.echo_cancellation:
+        from roark_device.audio.aec import SpeexEchoCanceller
+
+        echo = SpeexEchoCanceller()
+    return SoundDeviceAudio(
+        input_device=config.input_device,
+        output_device=config.output_device,
+        input_rate=config.input_rate,
+        output_rate=config.output_rate,
+        echo_canceller=echo,
+    )
+
+
+def build_wake_word(config: DeviceConfig, *, keyboard: bool) -> Any:
+    word = config.wake_word
+    if word in ("push-to-talk", "push_to_talk", "ptt"):
+        from roark_device.wakeword.push_to_talk import PushToTalk
+
+        ptt = PushToTalk()
+        if config.push_to_talk_gpio is not None:
+            ptt.listen_gpio(config.push_to_talk_gpio)
+        if keyboard or config.push_to_talk_gpio is None:
+            ptt.listen_keyboard()
+        return ptt
+    if word == "porcupine":
+        from roark_device.wakeword.porcupine import PorcupineEngine
+
+        if not config.porcupine_access_key:
+            raise ConfigError("wake_word = 'porcupine' needs PICOVOICE_ACCESS_KEY")
+        return PorcupineEngine(config.porcupine_access_key, keywords=config.porcupine_keywords)
+    from roark_device.wakeword.openwakeword import OpenWakeWordEngine
+
+    return OpenWakeWordEngine(word, threshold=config.wake_threshold)
+
+
+def _print_event(event: Any) -> None:
+    from roark_device.events import TranscriptEvent
+
+    if isinstance(event, TranscriptEvent) and event.final and event.text:
+        who = "you" if event.is_user else "agent"
+        print(f"  {who}: {event.text}", flush=True)
+
+
+# Exit codes of `run --once`.
+EXIT_OK = 0
+EXIT_FAILED = 1  # the call could not start, or dropped, or never connected
+EXIT_INTERRUPTED = 130
+
+
+def _say(line: str) -> None:
+    print(line, file=sys.stderr, flush=True)
+
+
+def call_printers(device: Any) -> tuple[Any, Any]:
+    """Console lines for the start and end of each call, with the conversation's id and link."""
+
+    def started(session: Any) -> None:
+        conversation = session.conversation_id or session.session_id
+        _say(f"● Call started: conversation {conversation}")
+        url = device.conversation_url(conversation)
+        if url:
+            _say(f"  {url}")
+
+    def ended(result: Any) -> None:
+        conversation = result.conversation_id or result.session_id
+        reason = result.reason.replace("_", " ")
+        _say(f"■ Call ended ({reason}, {result.duration_secs:.0f}s): conversation {conversation}")
+        if result.url:
+            _say(f"  {result.url}  (the transcript opens once Roark has recorded the call)")
+        else:
+            _say("  No app link for this base_url: set app_url in roark-device.toml to print one.")
+
+    return started, ended
+
+
+async def run_device(device: Any, *, once: bool = False) -> int:
+    """Run the loop (or one cycle) and turn its outcome into an exit code and one clear line."""
+    from roark_device.errors import SessionJoinError, describe, is_config_refusal
+
+    started, ended = call_printers(device)
+    device.on_call_started = device.on_call_started or started
+    device.on_call_ended = device.on_call_ended or ended
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, device.stop)
+        except (NotImplementedError, RuntimeError):
+            pass
+    try:
+        result = await device.run(once=once)
+    except (RoarkApiError, SessionJoinError) as e:
+        print(describe(e), file=sys.stderr, flush=True)
+        return EXIT_CONFIG if is_config_refusal(e) else EXIT_FAILED
+    finally:
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            with contextlib.suppress(NotImplementedError, RuntimeError):
+                loop.remove_signal_handler(sig)
+    if not once:
+        return EXIT_OK
+    if result is None:
+        return EXIT_INTERRUPTED  # stopped before a call
+    return EXIT_OK if result.ok else EXIT_FAILED
+
+
+async def _run(config: DeviceConfig, *, keyboard: bool, once: bool) -> int:
+    from roark_device.client import RoarkDevice
+
+    config.require_credentials()
+    audio = build_audio(config)
+    engine = build_wake_word(config, keyboard=keyboard)
+    device = RoarkDevice.from_config(
+        config,
+        audio=audio,
+        wake_word=engine,
+        on_event=_print_event,
+    )
+    if engine.name != "push-to-talk":
+        print(f"Listening for “{engine.name.replace('_', ' ')}”. Ctrl+C to quit.", file=sys.stderr)
+    return await run_device(device, once=once)
+
+
+async def _test_mic(config: DeviceConfig, seconds: float, *, wake: bool) -> int:
+    from roark_device.audio.base import FRAME_MS, SAMPLE_RATE, dbfs
+
+    audio = build_audio(config)
+    engine = build_wake_word(config, keyboard=False) if wake else None
+    await audio.start()
+    try:
+        print(
+            f"Speak for {seconds:.0f}s. Level in dBFS (speech is usually -40 to -10):",
+            file=sys.stderr,
+        )
+        frames = []
+        deadline = time.monotonic() + seconds
+        meter_every = max(1, 100 // FRAME_MS)
+        n = 0
+        while time.monotonic() < deadline:
+            frame = await audio.read()
+            frames.append(frame)
+            n += 1
+            detected = engine.feed(frame) if engine is not None else False
+            if n % meter_every == 0 or detected:
+                level = dbfs(frame)
+                bar = "#" * max(0, int((level + 70) / 2))
+                extra = ""
+                if engine is not None:
+                    score = getattr(engine, "last_score", None)
+                    extra = f"  wake {score:.2f}" if score is not None else ""
+                    if detected:
+                        extra += "  ← DETECTED"
+                print(f"\r{level:6.1f} {bar:<35}{extra}", end="", file=sys.stderr, flush=True)
+        print(file=sys.stderr)
+        recorded = np.concatenate(frames)
+        peak = int(np.abs(recorded).max()) if recorded.size else 0
+        print(f"Peak {peak} of 32767. Playing it back.", file=sys.stderr)
+        if peak < 300:
+            print(
+                "That is nearly silent: check input_device and the mixer (alsamixer).",
+                file=sys.stderr,
+            )
+        audio.play(recorded, SAMPLE_RATE)
+        await asyncio.sleep(0.2)
+        while audio.is_playing:
+            await asyncio.sleep(0.05)
+    finally:
+        await audio.stop()
+    return 0
+
+
+def _tools(target: str) -> int:
+    module_name, _, attr = target.partition(":")
+    sys.path.insert(0, ".")
+    module = importlib.import_module(module_name)
+    from roark_device.client import RoarkDevice
+    from roark_device.tools import ToolRegistry
+
+    candidates = [getattr(module, attr)] if attr else list(vars(module).values())
+    registries = [
+        c.registry if isinstance(c, RoarkDevice) else c
+        for c in candidates
+        if isinstance(c, RoarkDevice | ToolRegistry)
+    ]
+    if not registries:
+        print(f"No RoarkDevice or ToolRegistry found in {target}", file=sys.stderr)
+        return 1
+    schemas = [s for r in registries for s in r.schemas()]
+    print(json.dumps(schemas, indent=2))
+    return 0
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="roark-device", description=__doc__.split("\n\n")[0])
+    parser.add_argument("--version", action="version", version=f"roark-device {__version__}")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    def common(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--config", help="path to roark-device.toml")
+        p.add_argument("--input-device", help="PortAudio input device: index or part of its name")
+        p.add_argument("--output-device", help="PortAudio output device: index or part of its name")
+        p.add_argument(
+            "--wake-word",
+            help="hey_jarvis, alexa, hey_mycroft, hey_rhasspy, a .onnx path, "
+            "push-to-talk or porcupine",
+        )
+        p.add_argument("-v", "--verbose", action="store_true", help="debug logging")
+
+    run = sub.add_parser("run", help="listen for the wake word and talk to your agent")
+    common(run)
+    run.add_argument("--agent", help="the agent's id (else ROARK_AGENT_ID)")
+    run.add_argument("--base-url", help="Roark's API (default https://api.roark.ai)")
+    run.add_argument(
+        "--push-to-talk", action="store_true", help="press Enter instead of a wake word"
+    )
+    run.add_argument(
+        "--once",
+        action="store_true",
+        help="one wake (or press), one call, then exit: 0 if the call ran, 1 if it failed, "
+        "78 on a configuration refusal",
+    )
+    run.add_argument(
+        "--full-duplex",
+        action="store_true",
+        help="keep the microphone open while the agent speaks "
+        "(use with a headset or echo cancellation)",
+    )
+
+    mic = sub.add_parser("test-mic", help="check the microphone and speaker")
+    common(mic)
+    mic.add_argument("--seconds", type=float, default=3.0)
+    mic.add_argument("--wake", action="store_true", help="show the wake-word score live")
+
+    sub.add_parser("devices", help="list audio devices")
+
+    dl = sub.add_parser("download-models", help="fetch the openWakeWord models")
+    dl.add_argument("wake_words", nargs="*", help="pre-trained wake words (default hey_jarvis)")
+
+    tools = sub.add_parser("tools", help="print a module's device tools as JSON schemas")
+    tools.add_argument(
+        "target", help="module or module:attribute holding a RoarkDevice or ToolRegistry"
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parser().parse_args(argv)
+    try:
+        if args.command == "devices":
+            from roark_device.audio.sounddevice_io import list_devices
+
+            print(list_devices())
+            return 0
+        if args.command == "download-models":
+            _setup_logging("INFO")
+            from roark_device.wakeword.models import download_all
+
+            for path in download_all(args.wake_words or None):
+                print(path)
+            return 0
+        if args.command == "tools":
+            return _tools(args.target)
+
+        overrides: dict[str, Any] = {
+            "input_device": args.input_device,
+            "output_device": args.output_device,
+            "wake_word": args.wake_word,
+        }
+        if args.command == "run":
+            overrides["agent_id"] = args.agent
+            overrides["base_url"] = args.base_url
+            if args.push_to_talk:
+                overrides["wake_word"] = "push-to-talk"
+            if args.full_duplex:
+                overrides["half_duplex"] = False
+        config = load_config(args.config, **overrides)
+        _setup_logging("DEBUG" if args.verbose else config.log_level)
+        if args.command == "run":
+            return asyncio.run(_run(config, keyboard=args.push_to_talk, once=args.once))
+        if args.command == "test-mic":
+            return asyncio.run(_test_mic(config, args.seconds, wake=args.wake))
+    except ConfigError as e:
+        print(f"Configuration: {e}", file=sys.stderr)
+        return EXIT_CONFIG
+    except RoarkDeviceError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

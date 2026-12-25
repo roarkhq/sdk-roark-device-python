@@ -1,0 +1,7 @@
+# A Pi with a USB speakerphone (microphone and speaker in one device).
+# ROARK_API_KEY and ROARK_AGENT_ID come from the environment.
+wake_word = "hey_jarvis"
+input_device = "USB"
+output_device = "USB"
+half_duplex = true
+silence_timeout_secs = 20

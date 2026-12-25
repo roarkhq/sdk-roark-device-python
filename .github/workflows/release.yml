@@ -1,0 +1,50 @@
+name: Release
+
+# Manual until launch: run it from the Actions tab to publish the version in
+# pyproject.toml to PyPI (Trusted Publishing, no token in the repo) and tag it.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Refuse a version that is already tagged
+        id: version
+        run: |
+          version=$(grep -m1 -E '^version = ' pyproject.toml | sed -E 's/version = "(.*)"/\1/')
+          if git rev-parse "v$version" >/dev/null 2>&1; then
+            echo "v$version is already released; bump the version in pyproject.toml." >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Test
+        run: |
+          python -m pip install --upgrade pip build
+          pip install -e ".[dev]"
+          ruff check . && mypy && pytest -q
+      - name: Build
+        run: python -m build
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+      - name: Tag and create the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${{ steps.version.outputs.version }}"
+          git tag "v$version"
+          git push origin "v$version"
+          gh release create "v$version" dist/* --title "v$version" --generate-notes

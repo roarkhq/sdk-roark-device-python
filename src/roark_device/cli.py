@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import importlib
 import json
 import logging
@@ -94,34 +95,82 @@ def _print_event(event: Any) -> None:
         print(f"  {who}: {event.text}", flush=True)
 
 
-async def _run(config: DeviceConfig, *, keyboard: bool) -> int:
-    from roark_device.client import RoarkDevice
+# Exit codes of `run --once`.
+EXIT_OK = 0
+EXIT_FAILED = 1  # the call could not start, or dropped, or never connected
+EXIT_INTERRUPTED = 130
 
-    config.require_credentials()
-    audio = build_audio(config)
-    engine = build_wake_word(config, keyboard=keyboard)
-    device = RoarkDevice.from_config(config, audio=audio, wake_word=engine, on_event=_print_event)
 
+def _say(line: str) -> None:
+    print(line, file=sys.stderr, flush=True)
+
+
+def call_printers(device: Any) -> tuple[Any, Any]:
+    """Console lines for the start and end of each call, with the conversation's id and link."""
+
+    def started(session: Any) -> None:
+        conversation = session.conversation_id or session.session_id
+        _say(f"● Call started: conversation {conversation}")
+        url = device.conversation_url(conversation)
+        if url:
+            _say(f"  {url}")
+
+    def ended(result: Any) -> None:
+        conversation = result.conversation_id or result.session_id
+        reason = result.reason.replace("_", " ")
+        _say(f"■ Call ended ({reason}, {result.duration_secs:.0f}s): conversation {conversation}")
+        if result.url:
+            _say(f"  {result.url}  (the transcript opens once Roark has recorded the call)")
+        else:
+            _say("  No app link for this base_url: set app_url in roark-device.toml to print one.")
+
+    return started, ended
+
+
+async def run_device(device: Any, *, once: bool = False) -> int:
+    """Run the loop (or one cycle) and turn its outcome into an exit code and one clear line."""
+    from roark_device.errors import SessionJoinError, describe, is_config_refusal
+
+    started, ended = call_printers(device)
+    device.on_call_started = device.on_call_started or started
+    device.on_call_ended = device.on_call_ended or ended
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
         try:
             loop.add_signal_handler(sig, device.stop)
         except (NotImplementedError, RuntimeError):
             pass
+    try:
+        result = await device.run(once=once)
+    except (RoarkApiError, SessionJoinError) as e:
+        print(describe(e), file=sys.stderr, flush=True)
+        return EXIT_CONFIG if is_config_refusal(e) else EXIT_FAILED
+    finally:
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            with contextlib.suppress(NotImplementedError, RuntimeError):
+                loop.remove_signal_handler(sig)
+    if not once:
+        return EXIT_OK
+    if result is None:
+        return EXIT_INTERRUPTED  # stopped before a call
+    return EXIT_OK if result.ok else EXIT_FAILED
+
+
+async def _run(config: DeviceConfig, *, keyboard: bool, once: bool) -> int:
+    from roark_device.client import RoarkDevice
+
+    config.require_credentials()
+    audio = build_audio(config)
+    engine = build_wake_word(config, keyboard=keyboard)
+    device = RoarkDevice.from_config(
+        config,
+        audio=audio,
+        wake_word=engine,
+        on_event=_print_event,
+    )
     if engine.name != "push-to-talk":
         print(f"Listening for “{engine.name.replace('_', ' ')}”. Ctrl+C to quit.", file=sys.stderr)
-    try:
-        await device.run()
-    except RoarkApiError as e:
-        print(f"Roark refused the call: {e}", file=sys.stderr)
-        if e.code in ("forbidden", "NOT_ENABLED", "DEVICE_NOT_ENABLED"):
-            print(
-                "Device sessions may not be enabled for this project yet, or the key lacks "
-                "the conversation:start permission.",
-                file=sys.stderr,
-            )
-        return EXIT_CONFIG
-    return 0
+    return await run_device(device, once=once)
 
 
 async def _test_mic(config: DeviceConfig, seconds: float, *, wake: bool) -> int:
@@ -217,6 +266,12 @@ def _parser() -> argparse.ArgumentParser:
         "--push-to-talk", action="store_true", help="press Enter instead of a wake word"
     )
     run.add_argument(
+        "--once",
+        action="store_true",
+        help="one wake (or press), one call, then exit: 0 if the call ran, 1 if it failed, "
+        "78 on a configuration refusal",
+    )
+    run.add_argument(
         "--full-duplex",
         action="store_true",
         help="keep the microphone open while the agent speaks "
@@ -273,7 +328,7 @@ def main(argv: list[str] | None = None) -> int:
         config = load_config(args.config, **overrides)
         _setup_logging("DEBUG" if args.verbose else config.log_level)
         if args.command == "run":
-            return asyncio.run(_run(config, keyboard=args.push_to_talk))
+            return asyncio.run(_run(config, keyboard=args.push_to_talk, once=args.once))
         if args.command == "test-mic":
             return asyncio.run(_test_mic(config, args.seconds, wake=args.wake))
     except ConfigError as e:

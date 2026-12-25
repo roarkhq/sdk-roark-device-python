@@ -24,4 +24,7 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - Device tools: the `@device.tool` registry with JSON schemas, and the
   data-channel listener. Not live yet: Roark agents do not call device tools yet.
 - `roark-device` CLI: `run`, `test-mic`, `devices`, `download-models`, `tools`.
+- `run --once`: one wake, one call, then an exit code (0 ok, 1 failed, 78 configuration).
+- Every call prints its conversation id and a link to its transcript in the Roark app.
+- Refusals to start a call print as one line with what to do about them.
 - A systemd unit template and a Home Assistant example stub.

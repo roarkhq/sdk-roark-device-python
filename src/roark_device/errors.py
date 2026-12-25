@@ -191,3 +191,48 @@ def _seconds(value: str | None) -> float | None:
     except ValueError:
         return None
     return seconds if seconds >= 0 else None
+
+
+# What the person can do about a refusal, by code. Shown after the API's own message.
+_HINTS: dict[str, str] = {
+    "forbidden": "Device sessions may not be enabled for this project yet; "
+    "ask Roark to turn them on.",
+    "NOT_ENABLED": "Device sessions are not enabled for this project yet; "
+    "ask Roark to turn them on.",
+    "DEVICE_NOT_ENABLED": "Device sessions are not enabled for this project yet; "
+    "ask Roark to turn them on.",
+    "unauthorized": "Check ROARK_API_KEY: the key is missing, mistyped or revoked.",
+    "invalid_token": "Check ROARK_API_KEY: the key is missing, mistyped or revoked.",
+    "expired_token": "The API key has expired; create a new one in Roark.",
+    "insufficient_permissions": 'Give the API key the "Start conversations" permission.',
+    "resource_not_found": "Check ROARK_AGENT_ID: the key's project has no hosted agent "
+    "with that id.",
+    "resource_in_use": "The agent has no live version that takes calls; publish it in Roark.",
+    "insufficient_credits": "The account is out of credit; add credit in Roark's billing settings.",
+    "spend_cap_reached": "The account has reached its spend cap; raise it in Roark's billing "
+    "settings.",
+    "quota_exceeded": "Too many device sessions are open for this project or key; end one, "
+    "or wait for it to time out.",
+    "too_many_requests": "Too many calls were started this minute; wait a little.",
+}
+
+
+def describe(error: BaseException) -> str:
+    """One line a person can act on, for a failure to start a call."""
+    if isinstance(error, RoarkApiError):
+        if error.status is None:
+            return f"Could not reach Roark ({error.step or 'request'}): {error.message}"
+        status = f"HTTP {error.status}" + (f" {error.code}" if error.code else "")
+        line = f"Roark refused the call ({status}): {error.message.rstrip('.')}."
+        hint = _HINTS.get(error.code or "")
+        if hint and (error.step in (None, "mint") or not error.retryable):
+            line = f"{line} {hint}"
+        return line
+    if isinstance(error, SessionJoinError):
+        return f"Could not set up the call: {error}"
+    return f"{type(error).__name__}: {error}"
+
+
+def is_config_refusal(error: BaseException) -> bool:
+    """A refusal only a configuration change fixes (not billing, not transient)."""
+    return isinstance(error, RoarkApiError) and not error.retryable and not error.billing

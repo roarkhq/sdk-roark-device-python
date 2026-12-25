@@ -40,6 +40,9 @@ class DeviceConfig:
     api_key: str | None = None
     agent_id: str | None = None
     base_url: str = DEFAULT_BASE_URL
+    # The Roark app, for a link to each conversation. Known for the public API; set it
+    # when base_url points elsewhere, or no link is printed.
+    app_url: str | None = None
 
     # "hey_jarvis" (or another pre-trained openWakeWord name), a path to an .onnx model,
     # "push-to-talk", or "porcupine".

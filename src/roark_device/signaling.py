@@ -126,6 +126,8 @@ class DeviceSession:
     ice_servers: list[IceServerConfig]
     status: Callable[[], Awaitable[str | None]]
     end: Callable[[], Awaitable[None]]
+    # The minted conversation's id: its call id in the Roark app once recorded.
+    conversation_id: str | None = None
 
 
 def _headers(extra: dict[str, str] | None = None) -> dict[str, str]:

@@ -73,6 +73,18 @@ class CallResult:
     duration_secs: float
     connected: bool
     detail: str | None = None
+    # The conversation's id, and its transcript in the Roark app when that is known.
+    conversation_id: str | None = None
+    url: str | None = None
+
+    @property
+    def ok(self) -> bool:
+        """The call came up and ended normally (not dropped, timed out or failed)."""
+        return self.connected and self.reason not in (
+            EndReason.CONNECTION_LOST,
+            EndReason.CONNECT_TIMEOUT,
+            EndReason.ERROR,
+        )
 
 
 def _mic_track_class() -> type:
@@ -252,6 +264,7 @@ class Call:
             duration_secs=time.monotonic() - started,
             connected=self._connected.is_set(),
             detail=self._detail,
+            conversation_id=self.session.conversation_id,
         )
 
     async def _close(self, conn: Any, mic: Any) -> None:

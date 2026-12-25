@@ -28,6 +28,39 @@ roark-device run             # say "hey jarvis"
 
 No wake word handy? `roark-device run --push-to-talk` starts a call each time you press Enter.
 
+Each call prints its conversation id and a link to its transcript in the Roark app:
+
+```
+● Call started: conversation 8d6b9a3e-2c41-4f7a-b0e5-6a1c2d3e4f50
+  https://platform.roark.ai/calls/8d6b9a3e-2c41-4f7a-b0e5-6a1c2d3e4f50/transcript
+■ Call ended (agent ended, 42s): conversation 8d6b9a3e-2c41-4f7a-b0e5-6a1c2d3e4f50
+  https://platform.roark.ai/calls/8d6b9a3e-2c41-4f7a-b0e5-6a1c2d3e4f50/transcript  (the transcript opens once Roark has recorded the call)
+```
+
+The link opens in the project selected in the app. It is printed only for Roark's public API; with another `base_url`, set `app_url` in the config or you get the id alone.
+
+### A fast edit, run, listen loop
+
+`roark-device run --once` waits for one wake word (or one press with `--push-to-talk`), holds that call, then exits:
+
+| Exit code | Meaning |
+|---|---|
+| `0` | The call connected and ended normally |
+| `1` | The call could not start (after retries), never connected, or dropped |
+| `78` | A refusal only a configuration change fixes: device sessions off, a bad key, an unknown agent |
+| `130` | Interrupted before a call |
+
+```bash
+# change the agent in Roark, then:
+roark-device run --once --push-to-talk && echo "call ok"
+```
+
+If Roark refuses the call, `run` prints one line saying why and what to do, for example:
+
+```
+Roark refused the call (HTTP 403 forbidden): Device sessions are not enabled for this project. Device sessions may not be enabled for this project yet; ask Roark to turn them on.
+```
+
 To end a call, say "goodbye" or "stop listening", or stay silent for 30 seconds. The call also ends when the agent ends it.
 
 ### Hardware
@@ -59,6 +92,7 @@ See [`deploy/roark-device.toml.example`](deploy/roark-device.toml.example) for e
 | `silence_timeout_secs` | `30` | Ends the call after this long with nobody speaking |
 | `max_call_secs` | `600` | Ends any call after this long |
 | `stop_phrases` | `goodbye`, `stop listening`, … | Saying one ends the call |
+| `app_url` | `https://platform.roark.ai` for the public API | Where the printed conversation links point |
 
 Keep the API key out of the TOML file. Put it in the environment, or in a systemd `EnvironmentFile` only the service can read (below).
 

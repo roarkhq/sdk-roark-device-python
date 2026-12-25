@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import enum
 import logging
 import random
@@ -29,7 +30,14 @@ from roark_device.audio import earcon
 from roark_device.audio.base import AudioIO
 from roark_device.call import Call, CallResult, EndReason, EventCallback
 from roark_device.config import DEFAULT_STOP_PHRASES, DeviceConfig
-from roark_device.errors import ConfigError, RoarkApiError, SessionJoinError
+from roark_device.errors import (
+    ConfigError,
+    RoarkApiError,
+    SessionJoinError,
+    describe,
+    is_config_refusal,
+)
+from roark_device.links import app_url_for, conversation_url
 from roark_device.signaling import (
     DEFAULT_BASE_URL,
     ConnectionFactory,
@@ -91,6 +99,9 @@ class RoarkDevice:
         on_state: Callable[[DeviceState], Awaitable[None] | None] | None = None,
         connection_factory: ConnectionFactory | None = None,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        app_url: str | None = None,
+        on_call_started: Callable[[DeviceSession], Awaitable[None] | None] | None = None,
+        on_call_ended: Callable[[CallResult], Awaitable[None] | None] | None = None,
     ) -> None:
         if not api_key:
             raise ConfigError("api_key is required")
@@ -99,6 +110,10 @@ class RoarkDevice:
         self.api_key = api_key
         self.agent_id = agent_id
         self.base_url = base_url.rstrip("/")
+        # The Roark app, for links to each conversation; None when it cannot be known.
+        self.app_url = app_url_for(self.base_url, app_url)
+        self.on_call_started = on_call_started
+        self.on_call_ended = on_call_ended
         self._audio = audio
         self._wake_word = wake_word
         self.half_duplex = half_duplex
@@ -141,6 +156,7 @@ class RoarkDevice:
             stop_phrases=config.stop_phrases,
             connect_attempts=config.connect_attempts,
             backoff=Backoff(config.backoff_initial_secs, config.backoff_max_secs),
+            app_url=config.app_url,
             **kwargs,
         )
 
@@ -161,9 +177,15 @@ class RoarkDevice:
         """Mint a device conversation and join it. One attempt; raises on failure."""
         conversation = await mint_device_conversation(self.base_url, self.api_key, self.agent_id)
         logger.info("Minted conversation %s", conversation.id)
-        return await join_device_session(
+        session = await join_device_session(
             self.base_url, conversation.client_token, connection_factory=self._connection_factory
         )
+        session.conversation_id = conversation.id or session.session_id
+        return session
+
+    def conversation_url(self, conversation_id: str | None) -> str | None:
+        """The conversation's transcript in the Roark app, or None when the app is not known."""
+        return conversation_url(self.app_url, conversation_id)
 
     async def connect_with_retry(self) -> DeviceSession:
         """``connect`` with backoff on transient failures. Raises the last error."""
@@ -219,17 +241,24 @@ class RoarkDevice:
             )
             if self._stopping.is_set():
                 self._call.stop()
+            await self._notify(self.on_call_started, session)
             result = await self._call.run()
-            logger.info(
-                "Call %s ended: %s after %.0fs",
-                result.session_id,
-                result.reason,
-                result.duration_secs,
-            )
-            return result
         finally:
             self._call = None
             await session.end()
+        result = dataclasses.replace(
+            result,
+            conversation_id=session.conversation_id,
+            url=self.conversation_url(session.conversation_id),
+        )
+        logger.info(
+            "Call %s ended: %s after %.0fs",
+            result.conversation_id,
+            result.reason,
+            result.duration_secs,
+        )
+        await self._notify(self.on_call_ended, result)
+        return result
 
     # --- the loop -------------------------------------------------------------------------------
 
@@ -239,10 +268,12 @@ class RoarkDevice:
         if self._call is not None:
             self._call.stop()
 
-    async def run(self) -> None:
+    async def run(self, *, once: bool = False) -> CallResult | None:
         """Listen for the wake word and hold calls until ``stop()``.
 
-        Raises RoarkApiError on a refusal that needs a configuration change.
+        Raises RoarkApiError on a refusal that needs a configuration change. With
+        ``once``, holds a single call and returns its result; any failure to start
+        it is raised. Returns None when stopped before a call.
         """
         audio = self._require_audio()
         engine = self._wake_word
@@ -262,22 +293,42 @@ class RoarkDevice:
                     result = await self.talk(audio)
                 except (RoarkApiError, SessionJoinError) as e:
                     self._earcon(audio, earcon.error)
-                    if isinstance(e, RoarkApiError) and not e.retryable and not e.billing:
-                        logger.error("Roark refused the call: %s", e)
+                    await self._wait_for_playback(audio)
+                    if once or is_config_refusal(e):
+                        # The caller reports it; logging it here too would say it twice.
+                        logger.debug("Could not start the call: %s", e)
                         raise
-                    logger.error("Could not start the call: %s", e)
+                    logger.error(describe(e))
                     continue
                 if result.reason != EndReason.STOPPED:
                     self._earcon(audio, earcon.end)
                 # Let the tone play out before listening again, and drop what was heard meanwhile.
-                while audio.is_playing and not self._stopping.is_set():
-                    await asyncio.sleep(0.05)
+                await self._wait_for_playback(audio)
                 audio.drain_input()
+                if once:
+                    return result
+            return None
         finally:
             self._running = False
             await self._set_state(DeviceState.STOPPED)
             with contextlib.suppress(Exception):
                 await audio.stop()
+
+    async def _wait_for_playback(self, audio: AudioIO) -> None:
+        while audio.is_playing and not self._stopping.is_set():
+            await asyncio.sleep(0.05)
+
+    async def _notify(
+        self, callback: Callable[[Any], Awaitable[None] | None] | None, arg: Any
+    ) -> None:
+        if callback is None:
+            return
+        try:
+            result = callback(arg)
+            if asyncio.iscoroutine(result):
+                await result
+        except Exception:
+            logger.exception("callback failed")
 
     async def _wait_for_wake(self, audio: AudioIO, engine: WakeWordEngine) -> bool:
         engine.reset()

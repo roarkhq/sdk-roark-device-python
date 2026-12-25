@@ -1,0 +1,18 @@
+# The agent calls get_weather for the place asked about, and says the temperature.
+name = "Weather in Valletta"
+
+[[turns]]
+say = "What's the weather like in Valletta?"
+agent_says = ["Valletta"]
+
+[[turns]]
+say = "Thank you, that's all."
+
+[expect]
+max_duration_secs = 90
+agent_matches = ['\d+ ?(degrees|°)']
+forbid_tools = ["get_time"]
+
+[[expect.tools]]
+name = "get_weather"
+args = { location = "Valletta" }

@@ -194,6 +194,96 @@ During a call the agent sends `tool_call_request` on the data channel and the de
 
 [`examples/home_assistant`](examples/home_assistant) is a complete example: lights, switches, a thermostat and sensors over Home Assistant's REST API.
 
+## Evals: scripted conversations
+
+`roark-device eval` runs scripted conversations against your agent from the device. Each scenario is a real device call: the same mint, WebRTC and data channel as `run`, and your device tools really run. So each scenario shows up in Roark as a normal call that your collectors and reports score, and locally it passes or fails on its own expectations. Only the microphone and the speaker are scripted, so it needs no audio hardware and runs in CI.
+
+```bash
+roark-device eval examples/evals --tools examples/evals/tools.py
+```
+
+Progress goes to stderr as the calls run, and the report to stdout at the end (abridged):
+
+```
+[1/2] Time from the device
+● Call started: conversation 51d117f2-82b0-4b67-a7f9-925aacec682d
+  https://platform.roark.ai/calls/51d117f2-82b0-4b67-a7f9-925aacec682d/transcript
+  agent: Hi there, I'm Home Helper. How can I help?
+  [turn 1] What time is it right now?
+  you: What time is it right now?
+  agent: It's just after six, 6:09 PM, on Friday.
+  [turn 2] Thanks, goodbye.
+  you: Thanks, goodbye.
+PASS  Time from the device  (21s, stop phrase)
+[2/2] Weather in Valletta
+...
+
+PASS  Time from the device  (21s, stop phrase)
+      conversation 51d117f2-82b0-4b67-a7f9-925aacec682d
+      https://platform.roark.ai/calls/51d117f2-82b0-4b67-a7f9-925aacec682d/transcript
+      turn 1: answered after 2310 ms
+      tool get_time {} → It's Friday, 6:09 PM (CET). (1 ms)
+PASS  Weather in Valletta  (24s, stop phrase)
+      ...
+
+2 passed, 0 failed, 0 errors in 52s
+```
+
+A scenario is a TOML file. Paths are relative to it, and unknown keys are refused, so a typo cannot pass silently:
+
+```toml
+name = "Weather in Valletta"
+# wake_audio = "audio/hey_jarvis.wav"   # optional: wake the device with the real wake word first
+
+[[turns]]
+say = "What's the weather like in Valletta?"   # text, rendered by a local TTS
+agent_says = ["Valletta"]                       # optional: what the agent's answer to this turn contains
+
+[[turns]]
+audio = "audio/thanks.wav"     # or a recording: a 16-bit PCM WAV, any rate
+say = "Thank you, that's all." # with audio, the text is only for the report
+
+[expect]
+max_duration_secs = 90
+agent_says = ["degrees"]                 # anywhere in the agent's transcript
+agent_matches = ['\d+ ?(degrees|°)']     # regexes, case-insensitive
+agent_never_says = ["sorry"]
+forbid_tools = ["unlock_door"]
+# end_reason = ["agent_ended", "session_ended", "stop_phrase", "hung_up"]   # the default
+# every_turn_answered = true             # the default
+# only_listed_tools = false              # the default
+
+[[expect.tools]]                         # a device tool the agent should call
+name = "get_weather"
+args = { location = "Valletta" }         # these keys, with these values; others are ignored
+# times = 1                              # exactly; the default is at least once
+# ok = true                              # it answered without an error (the default)
+```
+
+How a scenario runs:
+
+1. The call starts at once, or, with `wake_audio`, when the configured wake word (`wake_word`, `--wake-word`) fires on that recording.
+2. The agent greets. The scripted user waits for the greeting to end, or `first_turn_wait_secs` (8) if there is none.
+3. Each turn plays in real time once the agent's previous turn is over: the agent spoke and then stayed quiet for `agent_quiet_secs` (1.5), with no device tool still running. Only audible agent audio counts, since the agent's track sends silent frames between words. A turn the agent has not started answering within `reply_timeout_secs` (20) is unanswered.
+4. The call ends when the agent ends it, when a turn says a stop phrase ("goodbye", "that's all" and the rest of `stop_phrases`), or when the eval hangs up after the agent answers the last turn (`hang_up = true`, the default). After `timeout_secs` (180) the call is ended whatever is happening.
+
+Text turns need a local TTS, never a cloud one: `say` on macOS, `espeak-ng` or `espeak` on Linux (`sudo apt install espeak-ng`), or any command with `--tts-command 'piper -m voice.onnx -f {out}'` (the text arrives on stdin and as `{text}`). Renders are cached in `~/.cache/roark-device/tts`. For CI, a recorded WAV per turn needs nothing installed and sounds like a person; synthetic voices are clear but flat.
+
+`roark-device eval --check` reads every scenario, renders its text, checks that the expected device tools are loaded and that any `wake_audio` fires the wake word, all without a call or credentials. It is a cheap first CI step.
+
+The microphone is open while the agent speaks (full duplex), since nothing scripted can echo. `--half-duplex` mutes it while the agent speaks, as `run` does by default.
+
+The eval reads the same configuration as `run`: `ROARK_API_KEY`, `ROARK_AGENT_ID` (or `--agent`), and roark-device.toml, including `tools` and `stop_phrases`. Other options: `-k TEXT` runs the matching scenarios only, `--fail-fast` stops at the first that does not pass, `--json PATH` (or `-` for stdout) and `--junit PATH` write reports, and `--save-audio DIR` keeps what the agent said as a WAV per scenario. The JSON report has, per scenario: the status, the conversation id and its transcript link, the end reason, the duration, each turn with its reply latency, the transcript, every device tool round trip (arguments, result or error, handler time) and every check.
+
+| Exit code | Meaning |
+|---|---|
+| `0` | Every scenario passed |
+| `1` | A scenario failed its checks, or its call could not start or dropped |
+| `78` | A configuration problem: a bad scenario file, no TTS for a text turn, an expected tool not loaded, missing credentials, or a refusal only a configuration change fixes (device sessions off, a bad key, an unknown agent), which stops the suite |
+| `130` | Interrupted |
+
+Each scenario is a billed call, like any other. Keep CI suites short, and run `--check` on every push and the calls on a schedule or before a release.
+
 ## Footprint and arm64
 
 The install is about 250 MB on disk (measured on macOS with Python 3.12). Most of it is onnxruntime, PyAV and pipecat's own dependencies, which is fine on a Pi 4 or 5 with a 16 GB or larger card. Every runtime dependency publishes **arm64 (aarch64) Linux wheels** for the versions pip resolves on Python 3.11 to 3.13 (checked against PyPI), so `pipx install` on Raspberry Pi OS needs no compiler. The exception is the optional `[aec]` extra, which builds against SpeexDSP. CI runs on x86-64 Linux only. There is no arm64 job yet (an emulated one would take too long to be worth it), so arm64 is checked by hand on a Pi before each release.

@@ -6,6 +6,20 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Added
+
+- `roark-device eval`: scripted conversations against the agent from the device.
+  Each scenario (a TOML file) is a real device call with the device tools really
+  running, so it lands in Roark as a normal call for collectors and reports, and
+  passes or fails locally on its expectations: what the agent says (substrings,
+  regexes, per turn), which device tools it calls with which arguments, the end
+  reason and the duration. Turns are WAV files or text rendered by a local TTS
+  (`say`, `espeak-ng`, or `--tts-command`); `wake_audio` wakes the device with the
+  real wake word first. Reports as text, `--json` and `--junit`, with the
+  conversation id, transcript link and tool round trips per scenario; exits 0 when
+  every scenario passes, 1 when one does not, 78 on a configuration problem.
+  `--check` validates a suite without a call. Example suite: `examples/evals`.
+
 ### Fixed
 
 - `deploy/roark-device.service` no longer sets `SupplementaryGroups=audio gpio`. On

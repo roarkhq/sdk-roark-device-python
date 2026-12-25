@@ -6,6 +6,7 @@ roark-device test-mic                      levels, a 3 s record and playback
 roark-device devices                       the audio devices PortAudio sees
 roark-device download-models               fetch the wake-word models ahead of time
 roark-device tools myapp.tools:device      print registered tools as JSON schemas
+roark-device eval evals/                   scripted conversations, pass or fail per scenario
 """
 
 from __future__ import annotations
@@ -316,6 +317,10 @@ def _parser() -> argparse.ArgumentParser:
         help="a .py path or module[:attribute] (default: tools in roark-device.toml)",
     )
     tools.add_argument("--config", help="path to roark-device.toml")
+
+    from roark_device.evals.command import add_parser as add_eval
+
+    add_eval(sub)
     return parser
 
 
@@ -342,19 +347,24 @@ def main(argv: list[str] | None = None) -> int:
             "output_device": args.output_device,
             "wake_word": args.wake_word,
         }
-        if args.command == "run":
+        if args.command in ("run", "eval"):
             overrides["agent_id"] = args.agent
             overrides["base_url"] = args.base_url
+        if args.command == "run":
             if args.push_to_talk:
                 overrides["wake_word"] = "push-to-talk"
             if args.full_duplex:
                 overrides["half_duplex"] = False
         config = load_config(args.config, **overrides)
-        if args.command == "run" and args.tools:
+        if args.command in ("run", "eval") and args.tools:
             config.tools = [*config.tools, *args.tools]
         _setup_logging("DEBUG" if args.verbose else config.log_level)
         if args.command == "run":
             return asyncio.run(_run(config, keyboard=args.push_to_talk, once=args.once))
+        if args.command == "eval":
+            from roark_device.evals.command import run as run_eval
+
+            return run_eval(args, config)
         if args.command == "test-mic":
             return asyncio.run(_test_mic(config, args.seconds, wake=args.wake))
     except ConfigError as e:

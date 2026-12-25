@@ -1,0 +1,15 @@
+# The agent answers "what time is it" with the device's get_time tool.
+name = "Time from the device"
+
+[[turns]]
+say = "What time is it right now?"
+
+[[turns]]
+say = "Thanks, goodbye."   # "goodbye" is a stop phrase: the device hangs up here
+
+[expect]
+max_duration_secs = 60
+
+[[expect.tools]]
+name = "get_time"
+times = 1

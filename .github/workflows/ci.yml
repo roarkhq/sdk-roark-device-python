@@ -69,7 +69,10 @@ jobs:
           python -m build
       - name: Install the wheel with pipx and run the CLI
         run: |
-          pipx install dist/*.whl
+          # A private pipx home: the runner's shared /opt/pipx is refused.
+          export PIPX_HOME="$RUNNER_TEMP/pipx" PIPX_BIN_DIR="$RUNNER_TEMP/pipx-bin"
+          export PATH="$PIPX_BIN_DIR:$PATH"
+          python -m pipx install dist/*.whl
           roark-device --version
           # Without credentials, `run` must refuse with the configuration exit code.
           set +e; roark-device run --push-to-talk; code=$?; set -e

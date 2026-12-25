@@ -51,3 +51,68 @@ def turn_on(entity_id: str) -> str:
     assert schemas[0]["name"] == "turn_on"
     assert schemas[0]["type"] == "device"
     assert schemas[0]["required"] == ["entity_id"]
+
+
+def test_an_unknown_wake_word_is_refused_before_credentials(capsys):
+    assert main(["run", "--wake-word", "hey_toaster"]) == EXIT_CONFIG
+    err = capsys.readouterr().err
+    assert err.count("\n") == 1  # one line, no traceback
+    assert "wake word 'hey_toaster'" in err and "hey_jarvis" in err
+
+
+def test_download_models_with_an_unknown_wake_word_is_one_line(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("ROARK_DEVICE_MODEL_DIR", str(tmp_path))
+    from roark_device.wakeword import models
+
+    monkeypatch.setattr(models, "ensure_model", lambda name, directory=None, **_: tmp_path / name)
+    assert main(["download-models", "hey_toaster"]) == EXIT_CONFIG
+    err = capsys.readouterr().err
+    assert "Configuration: wake word 'hey_toaster'" in err
+    assert "Traceback" not in err
+
+
+class _NoInputSounddevice:
+    class PortAudioError(Exception):
+        pass
+
+    def query_devices(self, device, kind):
+        if kind == "input":
+            raise self.PortAudioError(f"Error querying device {-1 if device is None else device}")
+        return {"default_samplerate": 48_000}
+
+
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        ([], "No microphone: this machine has no default input device"),
+        (["--input-device", "USB"], "No microphone matching 'USB'"),
+    ],
+)
+def test_no_microphone_is_one_line(args, expected, monkeypatch, capsys):
+    from roark_device.audio import sounddevice_io
+
+    monkeypatch.setattr(sounddevice_io, "_sounddevice", _NoInputSounddevice)
+    assert main(["test-mic", "--seconds", "0.1", *args]) == EXIT_CONFIG
+    err = capsys.readouterr().err
+    assert expected in err
+    assert "roark-device devices" in err and "--input-device" in err
+    assert err.count("\n") == 1
+
+
+def test_pipecat_logs_only_warnings_unless_verbose(capsys):
+    from loguru import logger as loguru_logger
+
+    from roark_device.cli import _setup_logging
+
+    try:
+        _setup_logging("INFO")
+        loguru_logger.debug("ICE gathering state is gathering")
+        loguru_logger.warning("something worth seeing")
+        err = capsys.readouterr().err
+        assert "something worth seeing" in err and "ICE gathering" not in err
+        _setup_logging("DEBUG")  # -v
+        loguru_logger.debug("ICE gathering state is gathering")
+        assert "ICE gathering" in capsys.readouterr().err
+    finally:
+        loguru_logger.remove()
+        loguru_logger.add(sys.stderr)

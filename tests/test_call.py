@@ -278,3 +278,90 @@ async def test_the_mic_track_paces_48k_frames():
     assert [f.pts for f in frames] == [0, 960, 1920, 2880, 3840]
     assert 0.06 <= elapsed < 0.2  # real time: 4 waits of 20 ms
     track.stop()
+
+
+async def _stream_agent(h: Harness, speech: np.ndarray, *, lead_secs: float, secs: float) -> None:
+    """The agent's track as it really is: a frame every 20 ms, silent between utterances."""
+    frame = 960  # 20 ms at 48 kHz
+    quiet = np.zeros(frame, dtype=np.int16)
+    start = int(lead_secs * 1000 / 20)
+    for i in range(int(secs * 1000 / 20)):
+        k = i - start
+        chunk = speech[k * frame : (k + 1) * frame] if k >= 0 else quiet
+        h.conn.agent_track.say(chunk if chunk.size else quiet)
+        await asyncio.sleep(0.02)
+
+
+async def test_half_duplex_reopens_the_microphone_while_the_agent_sends_silence():
+    # The bug in 0.1.0: silence frames counted as the agent speaking, so the microphone
+    # stayed muted for the whole call.
+    h = Harness(mic=tone(3.0))
+    h.audio.echo_tail_secs = 0.15  # as a real speaker has; frames arrive one at a time
+
+    async def script():
+        await _stream_agent(h, tone(0.4, 48_000), lead_secs=0.2, secs=1.6)
+        await h.message({"type": "ended", "reason": "completed"})
+
+    await run_with(h, h.call(half_duplex=True), script)
+    levels = [int(np.abs(f).max()) for f in h.mic.frames]
+    muted = [level == 0 for level in levels]
+    assert any(muted)  # the agent's 0.4 s of speech (and its echo tail) muted the microphone
+    assert sum(muted) < 0.6 * len(muted)  # ...but its silence did not
+    assert not any(muted[-15:])  # open again once the agent stopped talking
+
+
+async def test_the_agents_silence_does_not_hold_the_call_open():
+    h = Harness()
+
+    async def script():
+        await _stream_agent(h, np.zeros(0, dtype=np.int16), lead_secs=0, secs=5)
+
+    result = await run_with(h, h.call(silence_timeout_secs=0.5), script)
+    assert result.reason == EndReason.SILENCE_TIMEOUT
+    assert result.duration_secs < 2
+
+
+async def test_the_agent_leaving_is_the_agent_ending_the_call():
+    h = Harness()
+
+    async def script():
+        h.conn.agent_track.say(tone(0.2, 48_000))
+        await asyncio.sleep(0.05)
+        await h.conn.signal({"type": "peerLeft"})
+        h.conn.agent_track.end()  # the track ends right after, as it does for real
+
+    result = await run_with(h, h.call(), script)
+    assert result.reason == EndReason.AGENT_ENDED
+    assert result.detail == "the agent left the call"
+    assert result.ok
+    assert h.conn.signalling == []  # pipecat's own handler never saw it
+
+
+async def test_other_signalling_still_reaches_pipecat():
+    h = Harness()
+    status = {"type": "trackStatus", "receiver_index": 0, "enabled": False}
+
+    async def script():
+        await h.conn.signal(status)
+        await h.message({"type": "ended", "reason": "completed"})
+
+    await run_with(h, h.call(), script)
+    assert h.conn.signalling == [status]
+
+
+async def test_peer_left_on_a_real_pipecat_connection_logs_no_error():
+    from loguru import logger as loguru_logger
+    from pipecat.transports.smallwebrtc.connection import SmallWebRTCConnection
+
+    errors: list[str] = []
+    sink = loguru_logger.add(lambda m: errors.append(str(m)), level="ERROR")
+    try:
+        conn = SmallWebRTCConnection(ice_servers=[])
+        h = Harness()
+        call = h.call()
+        call._watch_peer_left(conn)
+        await conn._handle_signalling_message({"type": "peerLeft"})
+    finally:
+        loguru_logger.remove(sink)
+    assert call._reason == EndReason.AGENT_ENDED
+    assert errors == []

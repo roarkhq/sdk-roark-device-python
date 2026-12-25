@@ -12,8 +12,9 @@ from typing import Any
 import numpy as np
 
 from roark_device.audio.aec import EchoCanceller
-from roark_device.audio.base import FRAME_MS, FRAME_SAMPLES, SAMPLE_RATE, Pcm
+from roark_device.audio.base import FRAME_MS, FRAME_SAMPLES, SAMPLE_RATE, Pcm, is_audible
 from roark_device.audio.resample import Resampler
+from roark_device.errors import AudioDeviceError
 
 logger = logging.getLogger(__name__)
 
@@ -28,7 +29,7 @@ def _sounddevice() -> Any:
     try:
         import sounddevice
     except OSError as e:  # the module imports, but libportaudio2 is missing
-        raise RuntimeError(
+        raise AudioDeviceError(
             "PortAudio is not installed. On Raspberry Pi OS or Debian: "
             "sudo apt install libportaudio2"
         ) from e
@@ -40,8 +41,26 @@ def list_devices() -> str:
     return str(_sounddevice().query_devices())
 
 
+_SETTING = {"input": "--input-device (input_device", "output": "--output-device (output_device"}
+
+
+def _no_device(device: int | str | None, kind: str, error: Exception) -> AudioDeviceError:
+    what = "microphone" if kind == "input" else "speaker"
+    if device is None:
+        found = f"No {what}: this machine has no default {kind} device"
+    else:
+        found = f"No {what} matching {device!r}"
+    return AudioDeviceError(
+        f"{found} ({error}). List them with `roark-device devices` and pick one with "
+        f"{_SETTING[kind]} in roark-device.toml)."
+    )
+
+
 def _device_rate(sd: Any, device: int | str | None, kind: str) -> int:
-    info = sd.query_devices(device, kind)
+    try:
+        info = sd.query_devices(device, kind)
+    except (ValueError, sd.PortAudioError) as e:
+        raise _no_device(device, kind, e) from None
     return int(info["default_samplerate"])
 
 
@@ -81,6 +100,8 @@ class SoundDeviceAudio:
         self._out_buffer = bytearray()
         self._out_resamplers: dict[int, Resampler] = {}
         self._last_audible = 0.0
+        # Bytes at the front of _out_buffer up to the end of its last audible chunk.
+        self._audible_bytes = 0
         # What the speaker played, for the echo canceller's reference.
         self._played: collections.deque[bytes] = collections.deque(maxlen=200)
         self._ref_to_16k: Resampler | None = None
@@ -104,24 +125,31 @@ class SoundDeviceAudio:
         self._output_rate = self._output_rate or _device_rate(sd, self.output_device, "output")
         self._to_16k = Resampler(self._input_rate, SAMPLE_RATE)
         self._ref_to_16k = Resampler(self._output_rate, SAMPLE_RATE)
-        self._in_stream = sd.RawInputStream(
-            device=self.input_device,
-            samplerate=self._input_rate,
-            channels=1,
-            dtype="int16",
-            blocksize=self._input_rate * FRAME_MS // 1000,
-            callback=self._on_input,
-        )
-        self._out_stream = sd.RawOutputStream(
-            device=self.output_device,
-            samplerate=self._output_rate,
-            channels=1,
-            dtype="int16",
-            blocksize=self._output_rate * FRAME_MS // 1000,
-            callback=self._on_output,
-        )
-        self._in_stream.start()
-        self._out_stream.start()
+        try:
+            self._in_stream = sd.RawInputStream(
+                device=self.input_device,
+                samplerate=self._input_rate,
+                channels=1,
+                dtype="int16",
+                blocksize=self._input_rate * FRAME_MS // 1000,
+                callback=self._on_input,
+            )
+            self._out_stream = sd.RawOutputStream(
+                device=self.output_device,
+                samplerate=self._output_rate,
+                channels=1,
+                dtype="int16",
+                blocksize=self._output_rate * FRAME_MS // 1000,
+                callback=self._on_output,
+            )
+            self._in_stream.start()
+            self._out_stream.start()
+        except sd.PortAudioError as e:
+            await self.stop()
+            raise AudioDeviceError(
+                f"Cannot open the audio devices ({e}). List them with `roark-device devices` "
+                "and pick them with --input-device and --output-device."
+            ) from None
         logger.info(
             "Audio started: input %s at %d Hz, output %s at %d Hz",
             self.input_device if self.input_device is not None else "default",
@@ -198,18 +226,22 @@ class SoundDeviceAudio:
             resampler = Resampler(sample_rate, self.output_rate)
             self._out_resamplers[sample_rate] = resampler
         data = resampler(pcm).tobytes()
+        audible = is_audible(pcm)
         with self._out_lock:
             self._out_buffer.extend(data)
-            self._last_audible = time.monotonic()
+            if audible:
+                self._audible_bytes = len(self._out_buffer)
+                self._last_audible = time.monotonic()
 
     def clear_playback(self) -> None:
         with self._out_lock:
             self._out_buffer.clear()
+            self._audible_bytes = 0
 
     @property
     def is_playing(self) -> bool:
         with self._out_lock:
-            if self._out_buffer:
+            if self._audible_bytes > 0:
                 return True
             return time.monotonic() - self._last_audible < self.echo_tail_secs
 
@@ -220,7 +252,8 @@ class SoundDeviceAudio:
         with self._out_lock:
             chunk = bytes(self._out_buffer[:wanted])
             del self._out_buffer[:wanted]
-            if chunk:
+            if self._audible_bytes > 0:
+                self._audible_bytes = max(0, self._audible_bytes - len(chunk))
                 self._last_audible = time.monotonic()
         if len(chunk) < wanted:
             chunk += b"\x00" * (wanted - len(chunk))

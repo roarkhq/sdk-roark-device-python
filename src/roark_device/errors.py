@@ -94,6 +94,14 @@ class ConfigError(RoarkDeviceError):
     """The device is not configured well enough to run."""
 
 
+class WakeWordError(ConfigError, FileNotFoundError):
+    """No such wake word, or its model is missing. Still a FileNotFoundError, as before."""
+
+
+class AudioDeviceError(ConfigError):
+    """The microphone or speaker cannot be found or opened."""
+
+
 class RoarkApiError(RoarkDeviceError):
     """Roark's API refused or failed a request.
 

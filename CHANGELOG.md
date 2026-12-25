@@ -6,6 +6,30 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Fixed
+
+- Half-duplex (the default) muted the microphone for the whole call. The agent's
+  WebRTC track sends a frame every 20 ms, silence included, and every frame counted
+  as the agent speaking, so the agent greeted you and then heard nothing. Only
+  audible frames (above -60 dBFS) count now, in `SoundDeviceAudio` and `MemoryAudio`.
+  The agent's silence also no longer holds a quiet call open past `silence_timeout_secs`.
+- The agent hanging up (`peerLeft`) ends the call as `agent_ended` (exit 0 with
+  `--once`), not `connection_lost`. pipecat no longer logs an ERROR with a
+  validation traceback for it.
+- One line, not a traceback, for: no microphone or speaker (pointing at
+  `roark-device devices` and `--input-device`), PortAudio missing, and an unknown
+  wake word in `run`, `test-mic --wake` and `download-models`.
+- `run` checks `--wake-word` before the credentials, so a typo is reported first.
+
+### Changed
+
+- Each device tool answer is logged at INFO with its duration, after the
+  "Agent called device tool" line.
+- Tool entries leave out `"default": null` for optional arguments.
+- `WakeWordError` (still a `FileNotFoundError`) and `AudioDeviceError` are
+  `ConfigError`s.
+- README: Python 3.11 or newer is needed (macOS's built-in `python3` is 3.9).
+
 ## [0.1.0] - 2026-12-25
 
 First release.

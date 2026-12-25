@@ -80,7 +80,6 @@ def test_schema_from_types_defaults_and_docstring():
                 "type": "array",
                 "items": {"type": "string"},
                 "description": "Extra rooms to apply it to, in the order given.",
-                "default": None,
             },
             "boost": {"type": "boolean", "default": False},
         },
@@ -115,12 +114,9 @@ def test_annotated_literal_and_options():
         "maximum": 100,
         "default": 100,
     }
-    assert props["note"] == {"type": "string", "description": "Why", "default": None}
-    assert props["extra"] == {
-        "type": "object",
-        "additionalProperties": {"type": "integer"},
-        "default": None,
-    }
+    # A None default is left out: the agent omits the argument instead.
+    assert props["note"] == {"type": "string", "description": "Why"}
+    assert props["extra"] == {"type": "object", "additionalProperties": {"type": "integer"}}
     assert schema["required"] == ["state"]
 
 

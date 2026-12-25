@@ -2,7 +2,8 @@
 
 A call ends at the first of:
 
-- the agent's ``ended`` event, or the session reading ENDED or FAILED;
+- the agent's ``ended`` event, the agent leaving (``peerLeft``), or the session
+  reading ENDED or FAILED;
 - the person saying a stop phrase (matched on the agent's transcript of them);
 - nobody speaking for ``silence_timeout_secs``, or the call reaching ``max_call_secs``;
 - the connection failing (ICE or DTLS). A dropped call is never resumed: the
@@ -25,7 +26,15 @@ from typing import Any
 
 import numpy as np
 
-from roark_device.audio.base import FRAME_SAMPLES, SAMPLE_RATE, AudioIO, Pcm, dbfs, silence
+from roark_device.audio.base import (
+    FRAME_SAMPLES,
+    SAMPLE_RATE,
+    AudioIO,
+    Pcm,
+    dbfs,
+    is_audible,
+    silence,
+)
 from roark_device.audio.resample import Resampler, frame_to_mono
 from roark_device.events import (
     AgentEvent,
@@ -213,6 +222,26 @@ class Call:
             )
         self._done.set()
 
+    def _watch_peer_left(self, conn: Any) -> None:
+        """Treat the agent leaving (``peerLeft``) as the agent ending the call.
+
+        The agent's side sends ``{"type": "signalling", "message": {"type": "peerLeft"}}``
+        when it hangs up. pipecat 1.x's connection only parses ``trackStatus`` there and
+        logs an ERROR for anything else, and the track ending right after would read as
+        a dropped call. So the device takes ``peerLeft`` first.
+        """
+        original = getattr(conn, "_handle_signalling_message", None)
+        if original is None:
+            return
+
+        async def handle(message: Any) -> None:
+            if isinstance(message, dict) and message.get("type") == "peerLeft":
+                self._finish(EndReason.AGENT_ENDED, "the agent left the call")
+                return
+            await original(message)
+
+        conn._handle_signalling_message = handle
+
     def _touch(self) -> None:
         self._last_activity = time.monotonic()
 
@@ -235,6 +264,7 @@ class Call:
         async def on_lost(_: Any) -> None:
             self._finish(EndReason.CONNECTION_LOST, "the WebRTC connection dropped")
 
+        self._watch_peer_left(conn)
         conn.add_event_handler("app-message", on_message)
         conn.add_event_handler("connected", on_connected)
         for state in ("disconnected", "closed", "failed"):
@@ -353,7 +383,7 @@ class Call:
             if frame is None:
                 continue
             pcm, rate = frame_to_mono(frame)
-            if pcm.size and dbfs(pcm) > -60:
+            if pcm.size and is_audible(pcm):
                 self._touch()
             self.audio.play(pcm, rate)
 

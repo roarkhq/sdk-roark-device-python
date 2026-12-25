@@ -64,9 +64,21 @@ def build_audio(config: DeviceConfig) -> Any:
     )
 
 
+_PUSH_TO_TALK = ("push-to-talk", "push_to_talk", "ptt")
+
+
+def check_wake_word(config: DeviceConfig) -> None:
+    """Refuse an unknown wake word up front: before credentials, audio or downloads."""
+    if config.wake_word in (*_PUSH_TO_TALK, "porcupine"):
+        return
+    from roark_device.wakeword.models import check_wake_word as check_model
+
+    check_model(config.wake_word)
+
+
 def build_wake_word(config: DeviceConfig, *, keyboard: bool) -> Any:
     word = config.wake_word
-    if word in ("push-to-talk", "push_to_talk", "ptt"):
+    if word in _PUSH_TO_TALK:
         from roark_device.wakeword.push_to_talk import PushToTalk
 
         ptt = PushToTalk()
@@ -159,6 +171,7 @@ async def _run(config: DeviceConfig, *, keyboard: bool, once: bool) -> int:
     from roark_device.client import RoarkDevice
     from roark_device.tool_loader import load_all
 
+    check_wake_word(config)
     config.require_credentials()
     tools = load_all(config.tools, config)  # before the audio, so a bad module fails fast
     audio = build_audio(config)
@@ -181,6 +194,8 @@ async def _run(config: DeviceConfig, *, keyboard: bool, once: bool) -> int:
 async def _test_mic(config: DeviceConfig, seconds: float, *, wake: bool) -> int:
     from roark_device.audio.base import FRAME_MS, SAMPLE_RATE, dbfs
 
+    if wake:
+        check_wake_word(config)
     audio = build_audio(config)
     engine = build_wake_word(config, keyboard=False) if wake else None
     await audio.start()

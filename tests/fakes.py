@@ -66,6 +66,7 @@ class FakeConnection:
         self.audio_track: Any = None
         self.connected = False
         self.disconnected = False
+        self.signalling: list[Any] = []
 
     # signalling
     async def initialize(self, sdp: str, type: str) -> None:
@@ -73,6 +74,14 @@ class FakeConnection:
 
     def get_answer(self) -> dict[str, str] | None:
         return {"sdp": ANSWER_SDP, "type": "answer", "pc_id": "fake"}
+
+    async def _handle_signalling_message(self, message: Any) -> None:
+        """pipecat's handler for ``{"type": "signalling"}`` data-channel messages."""
+        self.signalling.append(message)
+
+    async def signal(self, message: Any) -> None:
+        """A signalling message from the agent, as pipecat's data channel hands it on."""
+        await self._handle_signalling_message(message)
 
     # call
     def add_event_handler(self, name: str, handler: Any) -> None:

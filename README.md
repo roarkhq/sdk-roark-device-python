@@ -10,8 +10,8 @@ The agent itself runs on Roark. The device supplies the microphone, the speaker 
 
 > **Status: alpha.** Device sessions are being rolled out. If `run` exits with
 > "device sessions may not be enabled", your project does not have them yet.
-> Device **tools**, where the agent calls functions that run on the Pi, are
-> scaffolded here but are **not live yet**. See [Device tools](#device-tools-not-live-yet).
+> Device **tools**, where the agent calls functions that run on the Pi, need
+> them too. See [Device tools](#device-tools).
 
 ## Quickstart (Raspberry Pi OS, Pi 4 or 5)
 
@@ -161,22 +161,36 @@ A Pi's speaker is close to its microphone, so by default the device is **half-du
   ```
   How well it works depends on the room and the hardware. Tune it on the device.
 
-## Device tools (not live yet)
+## Device tools
 
-Roark agents will be able to call tools that run on the device: a Home Assistant on the LAN, a GPIO pin, a local script. The registry is ready:
+Your agent can call tools that run on the device: a Home Assistant on the LAN, a GPIO pin, a local script. The agent stays on Roark; only the tool's body runs on the Pi, so whatever it touches never has to be reachable from the internet.
 
 ```python
-@device.tool
-async def turn_on(entity_id: str, brightness_pct: int = 100) -> str:
-    """Turn on a light.
-
-    Args:
-        entity_id: The entity, for example light.kitchen.
-        brightness_pct: Brightness, 0 to 100.
-    """
+@device.tool(changes_data=True, timeout=5)
+async def turn_on(
+    entity_id: Annotated[
+        str, Param("The entity, e.g. light.kitchen", pattern=r"^light\.[a-z0-9_]+$")
+    ],
+) -> str:
+    """Turn on a light."""
+    ...
+    return "Turned on the kitchen light."
 ```
 
-`@device.tool` builds each tool's JSON schema from its type hints and docstring. `roark-device tools mymodule:device` prints the schemas. Every call listens on the data channel for `tool_call_request` and answers with `tool_call_result`. **Roark's agents do not send these requests yet**, so for now tools can only be exercised locally (`device.registry.dispatch(...)`). [`examples/home_assistant`](examples/home_assistant) is a stub of the full example.
+`@device.tool` builds each tool's JSON schema from its type hints, `Param(...)` and docstring. To offer tools:
+
+1. **Print their entries:** `roark-device tools my_tools.py` (a path, or `module[:attribute]`) prints one `{"type": "device", ...}` entry per tool.
+2. **Add the entries to the agent's tools** in Roark. The agent can only call tools it has an entry for, and an agent takes at most 16 device tools (the SDK refuses a 17th with a clear message).
+3. **Run with them:** `roark-device run --tools my_tools.py`, or `tools = ["my_tools.py"]` in roark-device.toml. A module can offer a `ToolRegistry`, a `RoarkDevice`, or a `device_tools(config)` function, which can read its own table of the config file (`config.section("my_tools")`).
+
+During a call the agent sends `tool_call_request` on the data channel and the device answers with `tool_call_result`:
+
+- Arguments are checked against the tool's own schema before the handler runs; anything off is an error result, not a call.
+- An unknown tool name, a handler exception, or a handler that runs past its `timeout` (1 to 30 s, default 10) becomes an error result the agent can say back. The device answers just before the agent stops waiting.
+- A tool with `changes_data=True` is not cancelled when it runs late or the call ends, so a half-done change still finishes. Read-only tools are cancelled.
+- A result is a string (or JSON-able value, sent as JSON). Keep it short: the agent reads it out. Roark truncates results past 4,000 characters; `None` reads as "Done.".
+
+[`examples/home_assistant`](examples/home_assistant) is a complete example: lights, switches, a thermostat and sensors over Home Assistant's REST API.
 
 ## Footprint and arm64
 

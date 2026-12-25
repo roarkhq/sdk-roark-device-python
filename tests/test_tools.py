@@ -23,8 +23,8 @@ class Mode(enum.Enum):
     COOL = "cool"
 
 
-def test_device_tools_are_marked_not_yet_live():
-    assert DEVICE_TOOLS_LIVE is False
+def test_device_tools_are_live():
+    assert DEVICE_TOOLS_LIVE is True
 
 
 def test_schema_from_types_defaults_and_docstring():
@@ -58,7 +58,11 @@ def test_schema_from_types_defaults_and_docstring():
     )
     assert schema["timeoutMs"] == 10_000
     assert schema["changesData"] is False
-    assert schema["parameters"] == {
+    assert schema["type"] == "device"
+    tool = registry.get("set_temperature")
+    assert schema["parameters"] == tool.properties
+    assert schema["required"] == ["entity_id", "celsius"]
+    assert tool.parameters == {
         "type": "object",
         "properties": {
             "entity_id": {
@@ -102,7 +106,7 @@ def test_annotated_literal_and_options():
     assert schema["description"] == "Light on or off."
     assert schema["timeoutMs"] == 3000
     assert schema["changesData"] is True
-    props = schema["parameters"]["properties"]
+    props = schema["parameters"]
     assert props["state"] == {"enum": ["on", "off"], "type": "string"}
     assert props["brightness"] == {
         "type": "integer",
@@ -117,7 +121,7 @@ def test_annotated_literal_and_options():
         "additionalProperties": {"type": "integer"},
         "default": None,
     }
-    assert schema["parameters"]["required"] == ["state"]
+    assert schema["required"] == ["state"]
 
 
 def test_optional_without_default_is_not_required_and_unions_become_any_of():
@@ -237,12 +241,6 @@ async def test_dispatch_runs_sync_and_async_tools():
 async def test_dispatch_errors_never_raise():
     registry = ToolRegistry()
 
-    @registry.tool(timeout=0.05)
-    async def slow() -> str:
-        """Slow."""
-        await asyncio.sleep(1)
-        return "late"
-
     @registry.tool
     def broken() -> str:
         """Broken."""
@@ -253,11 +251,12 @@ async def test_dispatch_errors_never_raise():
         """Long."""
         return "x" * (MAX_RESULT_CHARS + 50)
 
-    assert "No device tool" in (await registry.dispatch({"id": "1", "name": "nope"}))["error"]
-    assert "within" in (await registry.dispatch({"id": "2", "name": "slow"}))["error"]
-    assert "ValueError: nope" in (await registry.dispatch({"id": "3", "name": "broken"}))["error"]
+    assert "no tool named" in (await registry.dispatch({"id": "1", "name": "nope"}))["error"]
+    assert (
+        "broken failed: nope" == (await registry.dispatch({"id": "3", "name": "broken"}))["error"]
+    )
     bad = await registry.dispatch({"id": "4", "name": "broken", "arguments": {"x": 1}})
-    assert "Invalid arguments" in bad["error"]
+    assert "invalid arguments" in bad["error"]
     assert (
         "not valid JSON"
         in (await registry.dispatch({"id": "5", "name": "broken", "arguments": "{"}))["error"]

@@ -78,7 +78,17 @@ class DeviceConfig:
 
     log_level: str = "INFO"
 
+    # Device tool modules to load: a path to a .py file or a module name, optionally
+    # with ":attribute". See roark_device.tool_loader.
+    tools: list[str] = field(default_factory=list)
+
     source: Path | None = None
+    # Other tables in the file (``[home_assistant]``, say), for tool modules to read.
+    sections: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+    def section(self, name: str) -> dict[str, Any]:
+        """One extra table of the config file, or {} when it has none."""
+        return dict(self.sections.get(name) or {})
 
     def require_credentials(self) -> tuple[str, str]:
         if not self.api_key:
@@ -136,6 +146,8 @@ def load_config(path: str | Path | None = None, **overrides: Any) -> DeviceConfi
         chosen = next((p for p in config_paths() if p.exists()), None)
 
     values: dict[str, Any] = {}
+    sections: dict[str, dict[str, Any]] = {}
+    known = {f.name for f in dataclasses.fields(DeviceConfig)} - {"source", "sections"}
     if chosen is not None:
         try:
             raw = tomllib.loads(chosen.read_text())
@@ -145,14 +157,18 @@ def load_config(path: str | Path | None = None, **overrides: Any) -> DeviceConfi
         table = raw.get("device", raw)
         if not isinstance(table, dict):
             raise ConfigError(f"{chosen}: [device] must be a table")
-        values.update(table)
+        for name, value in raw.items():
+            # Tables that are not settings belong to tool modules ([home_assistant]).
+            if name != "device" and name not in known and isinstance(value, dict):
+                sections[name] = value
+        values.update({k: v for k, v in table.items() if k not in sections})
 
     for env, name in _ENV.items():
         if os.environ.get(env):
             values[name] = os.environ[env]
     values.update({k: v for k, v in overrides.items() if v is not None})
 
-    fields = {f.name: f for f in dataclasses.fields(DeviceConfig) if f.name != "source"}
+    fields = {f.name: f for f in dataclasses.fields(DeviceConfig) if f.name in known}
     unknown = sorted(set(values) - set(fields))
     if unknown:
         raise ConfigError(f"Unknown setting(s): {', '.join(unknown)}")
@@ -160,6 +176,7 @@ def load_config(path: str | Path | None = None, **overrides: Any) -> DeviceConfi
         **{name: _coerce(name, value, fields[name].type) for name, value in values.items()}
     )
     config.source = chosen
+    config.sections = sections
     if config.connect_attempts < 1:
         raise ConfigError("connect_attempts must be at least 1")
     return config

@@ -1,29 +1,29 @@
-"""Tools that run on the device: a registry with JSON schemas, and the data-channel listener.
+"""Tools that run on the device: a registry with JSON schemas, and the data-channel dispatcher.
 
-NOT YET LIVE. Roark-hosted agents cannot call device tools yet: the server-side
-"device tool" type arrives in a later release. Until then you can register tools,
-read their schemas (``roark-device tools``), and test them locally with
-``ToolRegistry.dispatch``, but no agent will send a request during a call.
-
-The protocol the listener speaks, on the call's existing ``chat`` data channel:
+A Roark-hosted agent with device tools sends each call to the device on the call's
+``chat`` data channel and waits for the answer:
 
     agent → device  {"type": "tool_call_request", "id": "...", "name": "...", "arguments": {...}}
     device → agent  {"type": "tool_call_result", "id": "...", "result": "..."}
                     {"type": "tool_call_result", "id": "...", "error": "..."}
 
-A result is text, capped at ``MAX_RESULT_CHARS``. A tool that raises or runs past
-its timeout answers with ``error``, which the agent reads the same way it reads a
-failed HTTP tool.
+Every request gets exactly one answer. An unknown tool, arguments that do not fit
+the tool's schema, a handler that raises and a handler that runs out of time all
+answer with ``error``, which the agent reads the way it reads a failed HTTP tool.
+A result is text, capped at ``MAX_RESULT_CHARS``.
+
+The agent only calls tools it was configured with. ``roark-device tools`` prints
+each registered tool as the agent config's ``{"type": "device", ...}`` entry, to
+add to the agent in Roark. A tool's name, schema and timeout must match on both sides.
 
     device = RoarkDevice(...)
 
-    @device.tool
-    async def turn_on(entity_id: str, brightness: int = 100) -> str:
+    @device.tool(changes_data=True, timeout=5)
+    async def turn_on(entity_id: str) -> str:
         '''Turn on a light.
 
         Args:
             entity_id: The Home Assistant entity, for example light.kitchen.
-            brightness: Brightness from 0 to 100.
         '''
         ...
 """
@@ -38,27 +38,39 @@ import logging
 import re
 import types
 import typing
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any, TypeVar, overload
 
 logger = logging.getLogger(__name__)
 
-# Whether Roark's agents send tool_call_request yet. Flips when the server side ships.
-DEVICE_TOOLS_LIVE = False
+# Roark's agents send tool_call_request to devices (agent runtime, device sessions only).
+DEVICE_TOOLS_LIVE = True
 
 TOOL_CALL_REQUEST = "tool_call_request"
 TOOL_CALL_RESULT = "tool_call_result"
-# The agent caps tool results at this many characters; anything longer is cut here.
+# The agent reads at most this many characters of a result; longer ones are cut here.
 MAX_RESULT_CHARS = 4000
+# The agent keeps at most this much of an error.
+MAX_ERROR_CHARS = 500
+# An agent takes at most this many device tools, so a device offers no more.
+MAX_DEVICE_TOOLS = 16
 DEFAULT_TIMEOUT_SECS = 10.0
-# The server's ceiling on any tool's timeout.
+# The agent's bounds on a device tool's timeoutMs.
+MIN_TIMEOUT_SECS = 1.0
 MAX_TIMEOUT_SECS = 30.0
+MAX_DESCRIPTION_CHARS = 1024
+# The device gives up this much before the agent would, so its error arrives while the
+# agent is still waiting for it rather than after the agent has reported a timeout.
+REPLY_MARGIN_SECS = 0.25
 
 _NAME = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 
 ToolFunction = Callable[..., Any]
 F = TypeVar("F", bound=ToolFunction)
+
+# Tool calls still running after their call ended or their reply was sent, kept so they finish.
+_DETACHED: set[asyncio.Task[Any]] = set()
 
 
 class ToolDefinitionError(TypeError):
@@ -67,32 +79,47 @@ class ToolDefinitionError(TypeError):
 
 @dataclass(frozen=True)
 class Param:
-    """Describes a parameter, for ``Annotated[int, Param("Brightness, 0 to 100")]``."""
+    """Describes a parameter: ``Annotated[int, Param("Brightness, 0 to 100", minimum=0)]``."""
 
     description: str | None = None
     enum: tuple[Any, ...] | None = None
     minimum: float | None = None
     maximum: float | None = None
+    pattern: str | None = None
+    min_length: int | None = None
+    max_length: int | None = None
 
 
 @dataclass(frozen=True)
 class Tool:
     name: str
     description: str
+    # The JSON schema of the arguments: {"type": "object", "properties": ..., "required": ...}.
     parameters: dict[str, Any]
     function: ToolFunction
     timeout: float
     changes_data: bool
 
+    @property
+    def properties(self) -> dict[str, Any]:
+        return dict(self.parameters.get("properties") or {})
+
+    @property
+    def required(self) -> list[str]:
+        return list(self.parameters.get("required") or [])
+
     def schema(self) -> dict[str, Any]:
-        """The tool as the agent sees it: name, description and a JSON schema for its input."""
-        return {
+        """The tool as the agent config's device entry (``llm.tools``)."""
+        entry: dict[str, Any] = {
+            "type": "device",
             "name": self.name,
             "description": self.description,
-            "parameters": self.parameters,
-            "timeoutMs": int(self.timeout * 1000),
+            "parameters": self.properties,
+            "required": self.required,
+            "timeoutMs": round(self.timeout * 1000),
             "changesData": self.changes_data,
         }
+        return entry
 
 
 class ToolRegistry:
@@ -162,11 +189,10 @@ class ToolRegistry:
             raise ToolDefinitionError(
                 f"tool name {tool_name!r} must be 1 to 64 letters, digits, '_' or '-'"
             )
-        if tool_name in self._tools:
-            raise ToolDefinitionError(f"a tool named {tool_name!r} is already registered")
-        if not 0 < timeout <= MAX_TIMEOUT_SECS:
+        if not MIN_TIMEOUT_SECS <= timeout <= MAX_TIMEOUT_SECS:
             raise ToolDefinitionError(
-                f"timeout must be above 0 and at most {MAX_TIMEOUT_SECS:.0f}s"
+                f"{tool_name}: timeout must be {MIN_TIMEOUT_SECS:g} to {MAX_TIMEOUT_SECS:g} "
+                "seconds, the agent's bounds"
             )
         summary, param_docs = _parse_docstring(inspect.getdoc(function) or "")
         tool_description = description or summary
@@ -174,61 +200,107 @@ class ToolRegistry:
             raise ToolDefinitionError(
                 f"tool {tool_name!r} needs a description: a docstring or description=..."
             )
-        tool = Tool(
-            name=tool_name,
-            description=tool_description,
-            parameters=schema_of(function, param_docs),
-            function=function,
-            timeout=timeout,
-            changes_data=changes_data,
-        )
-        self._tools[tool_name] = tool
-        if not DEVICE_TOOLS_LIVE:
-            logger.debug(
-                "Registered device tool %r. Roark agents cannot call device tools yet; "
-                "it can be exercised locally with ToolRegistry.dispatch.",
-                tool_name,
+        if len(tool_description) > MAX_DESCRIPTION_CHARS:
+            raise ToolDefinitionError(
+                f"{tool_name}: the description is {len(tool_description)} characters; "
+                f"the agent takes at most {MAX_DESCRIPTION_CHARS}"
             )
+        return self.include(
+            Tool(
+                name=tool_name,
+                description=tool_description,
+                parameters=schema_of(function, param_docs),
+                function=function,
+                timeout=timeout,
+                changes_data=changes_data,
+            )
+        )
+
+    def include(self, tool: Tool) -> Tool:
+        """Add an already-built tool (from another registry, say)."""
+        if tool.name in self._tools:
+            raise ToolDefinitionError(f"a tool named {tool.name!r} is already registered")
+        if len(self._tools) >= MAX_DEVICE_TOOLS:
+            raise ToolDefinitionError(
+                f"cannot add {tool.name!r}: a device offers at most {MAX_DEVICE_TOOLS} tools, "
+                f"the most an agent takes, and {len(self._tools)} are registered "
+                f"({', '.join(self._tools)})"
+            )
+        self._tools[tool.name] = tool
         return tool
 
+    def extend(self, tools: Iterable[Tool]) -> None:
+        for tool in tools:
+            self.include(tool)
+
     def schemas(self) -> list[dict[str, Any]]:
+        """Every tool as the agent config's device entry."""
         return [tool.schema() for tool in self._tools.values()]
 
     async def dispatch(self, request: dict[str, Any]) -> dict[str, Any]:
         """Run one ``tool_call_request`` and return its ``tool_call_result``. Never raises."""
         call_id = request.get("id")
-        reply: dict[str, Any] = {"type": TOOL_CALL_RESULT, "id": call_id}
         name = request.get("name")
         tool = self._tools.get(name) if isinstance(name, str) else None
         if tool is None:
-            reply["error"] = f"No device tool named {name!r}."
-            return reply
-        arguments = request.get("arguments") or {}
+            known = ", ".join(self._tools) or "none"
+            return _error(call_id, f"This device has no tool named {name!r} (it has: {known}).")
+        arguments = request.get("arguments")
+        if arguments is None:
+            arguments = {}
         if isinstance(arguments, str):
             try:
                 arguments = json.loads(arguments)
             except ValueError:
-                reply["error"] = "The tool's arguments were not valid JSON."
-                return reply
+                return _error(call_id, f"{tool.name}: the arguments were not valid JSON.")
         if not isinstance(arguments, dict):
-            reply["error"] = "The tool's arguments must be an object."
-            return reply
+            return _error(call_id, f"{tool.name}: the arguments must be an object.")
+        problem = validate(arguments, tool.parameters)
+        if problem:
+            return _error(call_id, f"{tool.name}: invalid arguments: {problem}")
+        # A null for an optional argument means "use the default".
+        required = set(tool.required)
+        arguments = {k: v for k, v in arguments.items() if v is not None or k in required}
         try:
             bound = inspect.signature(tool.function).bind(**arguments)
         except TypeError as e:
-            reply["error"] = f"Invalid arguments for {tool.name}: {e}"
-            return reply
+            return _error(call_id, f"{tool.name}: invalid arguments: {e}")
+        budget = max(0.1, tool.timeout - REPLY_MARGIN_SECS)
+        task = asyncio.ensure_future(_call(tool.function, bound))
         try:
-            result = await asyncio.wait_for(_call(tool.function, bound), timeout=tool.timeout)
+            # A tool that changes something is never cancelled halfway: on a timeout it
+            # keeps running to the end, and the agent is told it did not answer in time.
+            result = await asyncio.wait_for(
+                asyncio.shield(task) if tool.changes_data else task, timeout=budget
+            )
         except TimeoutError:
-            reply["error"] = f"{tool.name} did not finish within {tool.timeout:g}s."
-            return reply
+            if tool.changes_data and not task.done():
+                _detach(task)
+            return _error(call_id, f"{tool.name} did not finish within {tool.timeout:g}s.")
         except Exception as e:
-            logger.exception("Device tool %s failed", tool.name)
-            reply["error"] = f"{tool.name} failed: {type(e).__name__}: {e}"[:MAX_RESULT_CHARS]
-            return reply
-        reply["result"] = _result_text(result)
-        return reply
+            logger.warning("Device tool %s failed: %s: %s", tool.name, type(e).__name__, e)
+            return _error(call_id, f"{tool.name} failed: {_reason(e)}")
+        return {"type": TOOL_CALL_RESULT, "id": call_id, "result": _result_text(result)}
+
+
+def _error(call_id: Any, message: str) -> dict[str, Any]:
+    return {"type": TOOL_CALL_RESULT, "id": call_id, "error": message[:MAX_ERROR_CHARS]}
+
+
+def _reason(error: BaseException) -> str:
+    text = str(error).strip()
+    return text if text else type(error).__name__
+
+
+def _detach(task: asyncio.Task[Any]) -> None:
+    _DETACHED.add(task)
+
+    def done(t: asyncio.Task[Any]) -> None:
+        _DETACHED.discard(t)
+        if not t.cancelled() and t.exception() is not None:
+            logger.warning("A device tool failed after its call gave up: %s", t.exception())
+
+    task.add_done_callback(done)
 
 
 async def _call(function: ToolFunction, bound: inspect.BoundArguments) -> Any:
@@ -248,23 +320,25 @@ def _result_text(result: Any) -> str:
         text = result
     else:
         try:
-            text = json.dumps(result, default=str)
+            text = json.dumps(result, default=str, ensure_ascii=False)
         except (TypeError, ValueError):
             text = str(result)
     return text[:MAX_RESULT_CHARS]
 
 
 class ToolCallListener:
-    """Answers tool_call_request messages from the agent on the call's data channel.
+    """Answers the agent's tool_call_request messages on one call's data channel.
 
-    Scaffolding until device tools are live on Roark's side: attached to every call,
-    it does nothing until a request arrives.
+    Each request runs as its own task, so a slow tool never holds up the call's
+    audio or another tool. When the call ends, read-only tools still running are
+    cancelled, and tools that change something are left to finish.
     """
 
     def __init__(self, registry: ToolRegistry, send: Callable[[dict[str, Any]], None]) -> None:
         self._registry = registry
         self._send = send
-        self._running: set[asyncio.Task[None]] = set()
+        self._running: dict[asyncio.Task[None], bool] = {}
+        self._closed = False
 
     def handles(self, message: Any) -> bool:
         return isinstance(message, dict) and message.get("type") == TOOL_CALL_REQUEST
@@ -273,26 +347,114 @@ class ToolCallListener:
         """Start answering a request. Returns whether the message was one."""
         if not self.handles(message):
             return False
+        name = message.get("name")
+        tool = self._registry.get(name) if isinstance(name, str) else None
+        logger.info("Agent called device tool %s (call %s)", name, message.get("id"))
         task = asyncio.create_task(self._answer(message))
-        self._running.add(task)
-        task.add_done_callback(self._running.discard)
+        self._running[task] = bool(tool and tool.changes_data)
+        task.add_done_callback(lambda t: self._running.pop(t, None))
         return True
 
     async def _answer(self, request: dict[str, Any]) -> None:
         reply = await self._registry.dispatch(request)
+        if self._closed:
+            return
+        if "error" in reply:
+            logger.info("Device tool %s answered an error: %s", request.get("name"), reply["error"])
         try:
             self._send(reply)
         except Exception as e:
             logger.warning("Could not send the result of tool call %s: %s", request.get("id"), e)
 
     async def close(self) -> None:
-        for task in list(self._running):
-            task.cancel()
-        for task in list(self._running):
+        self._closed = True
+        cancelled = []
+        for task, changes_data in list(self._running.items()):
+            if changes_data:
+                _detach(task)
+            else:
+                task.cancel()
+                cancelled.append(task)
+        for task in cancelled:
             try:
                 await task
             except BaseException:
                 pass
+
+
+# --- argument checks ---------------------------------------------------------------------------
+
+_JSON_TYPES: dict[str, Callable[[Any], bool]] = {
+    "string": lambda v: isinstance(v, str),
+    "integer": lambda v: isinstance(v, int) and not isinstance(v, bool),
+    "number": lambda v: isinstance(v, int | float) and not isinstance(v, bool),
+    "boolean": lambda v: isinstance(v, bool),
+    "array": lambda v: isinstance(v, list),
+    "object": lambda v: isinstance(v, dict),
+    "null": lambda v: v is None,
+}
+
+
+def validate(value: Any, schema: dict[str, Any], where: str = "") -> str | None:
+    """The first way ``value`` breaks ``schema`` (the subset this module writes), or None.
+
+    The agent's arguments are untrusted input, so a tool only runs with arguments
+    that fit its own schema.
+    """
+    label = where or "arguments"
+    if "anyOf" in schema:
+        if any(validate(value, option, where) is None for option in schema["anyOf"]):
+            return None
+        return f"{label} matches none of the allowed forms"
+    kind = schema.get("type")
+    if isinstance(kind, str) and kind in _JSON_TYPES and not _JSON_TYPES[kind](value):
+        return f"{label} must be {'an' if kind[0] in 'aeiou' else 'a'} {kind}"
+    if "enum" in schema and value not in schema["enum"]:
+        return f"{label} must be one of {', '.join(json.dumps(v) for v in schema['enum'])}"
+    if isinstance(value, int | float) and not isinstance(value, bool):
+        if "minimum" in schema and value < schema["minimum"]:
+            return f"{label} must be at least {schema['minimum']:g}"
+        if "maximum" in schema and value > schema["maximum"]:
+            return f"{label} must be at most {schema['maximum']:g}"
+    if isinstance(value, str):
+        if "minLength" in schema and len(value) < schema["minLength"]:
+            return f"{label} must be at least {schema['minLength']} characters"
+        if "maxLength" in schema and len(value) > schema["maxLength"]:
+            return f"{label} must be at most {schema['maxLength']} characters"
+        if "pattern" in schema and not re.search(schema["pattern"], value):
+            return f"{label} is not in the expected form ({schema['pattern']})"
+    if isinstance(value, list) and isinstance(schema.get("items"), dict):
+        for i, item in enumerate(value):
+            problem = validate(item, schema["items"], f"{label}[{i}]")
+            if problem:
+                return problem
+    if isinstance(value, dict) and kind == "object":
+        properties = schema.get("properties")
+        if isinstance(properties, dict):
+            for key in schema.get("required") or []:
+                if key not in value:
+                    return f"{_join(where, key)} is required"
+            required = set(schema.get("required") or [])
+            for key, item in value.items():
+                if item is None and key not in required:
+                    continue  # an optional argument sent as null: left at its default
+                if key in properties:
+                    problem = validate(item, properties[key], _join(where, key))
+                    if problem:
+                        return problem
+                elif schema.get("additionalProperties") is False:
+                    return f"{_join(where, key)} is not an argument of this tool"
+        extra = schema.get("additionalProperties")
+        if isinstance(extra, dict):
+            for key, item in value.items():
+                problem = validate(item, extra, _join(where, key))
+                if problem:
+                    return problem
+    return None
+
+
+def _join(where: str, key: str) -> str:
+    return f"{where}.{key}" if where else key
 
 
 # --- JSON schema from a signature -------------------------------------------------------------
@@ -371,6 +533,12 @@ def _schema_of_type(annotation: Any, where: str) -> tuple[dict[str, Any], bool]:
                     schema["minimum"] = meta.minimum
                 if meta.maximum is not None:
                     schema["maximum"] = meta.maximum
+                if meta.pattern is not None:
+                    schema["pattern"] = meta.pattern
+                if meta.min_length is not None:
+                    schema["minLength"] = meta.min_length
+                if meta.max_length is not None:
+                    schema["maxLength"] = meta.max_length
         return schema, optional
 
     if origin in (typing.Union, types.UnionType):

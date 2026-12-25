@@ -140,10 +140,19 @@ class RoarkDevice:
         *,
         audio: AudioIO | None = None,
         wake_word: WakeWordEngine | None = None,
+        tools: ToolRegistry | None = None,
         **kwargs: Any,
     ) -> RoarkDevice:
+        """A device from configuration, with the tools of every ``config.tools`` module.
+
+        Pass ``tools`` (from ``tool_loader.load_all``) when they are already loaded.
+        """
+        from roark_device.tool_loader import load_all
+
         api_key, agent_id = config.require_credentials()
-        return cls(
+        if tools is None:
+            tools = load_all(config.tools, config)
+        device = cls(
             api_key,
             agent_id,
             config.base_url,
@@ -159,13 +168,16 @@ class RoarkDevice:
             app_url=config.app_url,
             **kwargs,
         )
+        device.registry.extend(tools.tools)
+        return device
 
     # --- tools ----------------------------------------------------------------------------------
 
     def tool(self, function: F | None = None, /, **options: Any) -> Any:
         """Register a device tool: ``@device.tool`` or ``@device.tool(timeout=5)``.
 
-        Not yet live: Roark agents cannot call device tools yet. See ``roark_device.tools``.
+        The agent calls it during a call; add its entry (``roark-device tools``) to the
+        agent's tools first. See ``roark_device.tools``.
         """
         if function is not None:
             return self.registry.tool(function, **options)

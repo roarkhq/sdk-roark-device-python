@@ -110,7 +110,7 @@ sudo systemctl daemon-reload && sudo systemctl enable --now roark-device
 journalctl -u roark-device -f
 ```
 
-The unit runs as `pi`. Edit `User=` and the `ExecStart` path if yours differs. A configuration problem (no key, an unknown agent, device sessions not enabled) exits with code 78, and the unit does not restart on it. Network failures are retried.
+The unit runs as `pi`. Edit `User=` and the `ExecStart` path if yours differs. For push-to-talk on a GPIO pin (`push_to_talk_gpio`) on a Raspberry Pi, add `SupplementaryGroups=gpio` under `[Service]`. A configuration problem (no key, an unknown agent, device sessions not enabled) exits with code 78, and the unit does not restart on it. Network failures are retried.
 
 ## How it works
 

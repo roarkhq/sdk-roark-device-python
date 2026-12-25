@@ -23,7 +23,9 @@ After=network-online.target sound.target
 Type=simple
 User=pi
 Group=audio
-SupplementaryGroups=audio gpio
+# Using push_to_talk_gpio (a button on a Raspberry Pi GPIO pin)? The service also needs
+# the gpio group, which Raspberry Pi OS has and most other Linux systems don't:
+#   SupplementaryGroups=gpio
 EnvironmentFile=/etc/roark-device/roark-device.env
 ExecStart=/home/pi/.local/bin/roark-device run --config /etc/roark-device/roark-device.toml
 Restart=on-failure

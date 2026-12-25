@@ -6,6 +6,13 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Fixed
+
+- `deploy/roark-device.service` no longer sets `SupplementaryGroups=audio gpio`. On
+  Linux without a `gpio` group (Ubuntu, most x86-64 machines) systemd refused to start
+  the service. GPIO push-to-talk on a Raspberry Pi needs `SupplementaryGroups=gpio`
+  added back; the unit and the README say so.
+
 ## [0.1.1] - 2026-12-25
 
 ### Fixed

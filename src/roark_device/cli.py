@@ -13,7 +13,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
-import importlib
 import json
 import logging
 import signal
@@ -158,16 +157,22 @@ async def run_device(device: Any, *, once: bool = False) -> int:
 
 async def _run(config: DeviceConfig, *, keyboard: bool, once: bool) -> int:
     from roark_device.client import RoarkDevice
+    from roark_device.tool_loader import load_all
 
     config.require_credentials()
+    tools = load_all(config.tools, config)  # before the audio, so a bad module fails fast
     audio = build_audio(config)
     engine = build_wake_word(config, keyboard=keyboard)
     device = RoarkDevice.from_config(
         config,
         audio=audio,
         wake_word=engine,
+        tools=tools,
         on_event=_print_event,
     )
+    if device.registry.tools:
+        names = ", ".join(t.name for t in device.registry.tools)
+        print(f"Device tools: {names}", file=sys.stderr)
     if engine.name != "push-to-talk":
         print(f"Listening for “{engine.name.replace('_', ' ')}”. Ctrl+C to quit.", file=sys.stderr)
     return await run_device(device, once=once)
@@ -221,24 +226,16 @@ async def _test_mic(config: DeviceConfig, seconds: float, *, wake: bool) -> int:
     return 0
 
 
-def _tools(target: str) -> int:
-    module_name, _, attr = target.partition(":")
-    sys.path.insert(0, ".")
-    module = importlib.import_module(module_name)
-    from roark_device.client import RoarkDevice
-    from roark_device.tools import ToolRegistry
+def _tools(targets: list[str], config: DeviceConfig) -> int:
+    from roark_device.tool_loader import load_all
 
-    candidates = [getattr(module, attr)] if attr else list(vars(module).values())
-    registries = [
-        c.registry if isinstance(c, RoarkDevice) else c
-        for c in candidates
-        if isinstance(c, RoarkDevice | ToolRegistry)
-    ]
-    if not registries:
-        print(f"No RoarkDevice or ToolRegistry found in {target}", file=sys.stderr)
+    if "." not in sys.path:
+        sys.path.insert(0, ".")
+    registry = load_all(targets or config.tools, config)
+    if not registry.tools:
+        print("No device tools: pass a module or set tools in roark-device.toml", file=sys.stderr)
         return 1
-    schemas = [s for r in registries for s in r.schemas()]
-    print(json.dumps(schemas, indent=2))
+    print(json.dumps(registry.schemas(), indent=2))
     return 0
 
 
@@ -272,6 +269,12 @@ def _parser() -> argparse.ArgumentParser:
         "78 on a configuration refusal",
     )
     run.add_argument(
+        "--tools",
+        action="append",
+        metavar="MODULE",
+        help="device tools to offer: a .py path or module[:attribute] (repeatable)",
+    )
+    run.add_argument(
         "--full-duplex",
         action="store_true",
         help="keep the microphone open while the agent speaks "
@@ -288,10 +291,16 @@ def _parser() -> argparse.ArgumentParser:
     dl = sub.add_parser("download-models", help="fetch the openWakeWord models")
     dl.add_argument("wake_words", nargs="*", help="pre-trained wake words (default hey_jarvis)")
 
-    tools = sub.add_parser("tools", help="print a module's device tools as JSON schemas")
-    tools.add_argument(
-        "target", help="module or module:attribute holding a RoarkDevice or ToolRegistry"
+    tools = sub.add_parser(
+        "tools", help="print device tools as the entries to add to the agent's tools"
     )
+    tools.add_argument(
+        "targets",
+        nargs="*",
+        metavar="MODULE",
+        help="a .py path or module[:attribute] (default: tools in roark-device.toml)",
+    )
+    tools.add_argument("--config", help="path to roark-device.toml")
     return parser
 
 
@@ -311,7 +320,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(path)
             return 0
         if args.command == "tools":
-            return _tools(args.target)
+            return _tools(args.targets, load_config(args.config))
 
         overrides: dict[str, Any] = {
             "input_device": args.input_device,
@@ -326,6 +335,8 @@ def main(argv: list[str] | None = None) -> int:
             if args.full_duplex:
                 overrides["half_duplex"] = False
         config = load_config(args.config, **overrides)
+        if args.command == "run" and args.tools:
+            config.tools = [*config.tools, *args.tools]
         _setup_logging("DEBUG" if args.verbose else config.log_level)
         if args.command == "run":
             return asyncio.run(_run(config, keyboard=args.push_to_talk, once=args.once))

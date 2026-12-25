@@ -1,7 +1,17 @@
-# A Pi with a USB speakerphone (microphone and speaker in one device).
-# ROARK_API_KEY and ROARK_AGENT_ID come from the environment.
+# A Pi with a USB speakerphone (microphone and speaker in one device) that lets
+# your agent control Home Assistant. ROARK_API_KEY, ROARK_AGENT_ID and HA_TOKEN
+# come from the environment; never put keys in this file.
 wake_word = "hey_jarvis"
 input_device = "USB"
 output_device = "USB"
 half_duplex = true
 silence_timeout_secs = 20
+
+# Device tools to offer on every call. A relative path is relative to this file.
+tools = ["home_assistant.py"]
+
+[home_assistant]
+url = "http://homeassistant.local:8123"   # or HA_URL
+# Optional: narrow what the agent may touch.
+# allowed_domains = ["light", "climate"]
+# allowed_entities = ["light.kitchen", "climate.living_room"]

@@ -49,4 +49,5 @@ def turn_on(entity_id: str) -> str:
         sys.modules.pop("my_tools", None)
     schemas = json.loads(capsys.readouterr().out)
     assert schemas[0]["name"] == "turn_on"
-    assert schemas[0]["parameters"]["required"] == ["entity_id"]
+    assert schemas[0]["type"] == "device"
+    assert schemas[0]["required"] == ["entity_id"]

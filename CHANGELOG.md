@@ -6,6 +6,23 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Added
+
+- Device tools are live: the agent's `tool_call_request` messages are dispatched to
+  `@device.tool` handlers and answered with `tool_call_result`. Arguments are
+  validated against the tool's schema; unknown tools, exceptions and timeouts are
+  error results; `changes_data` tools finish even when late.
+- Tool entries match the agent's device tool (`{"type": "device", "parameters",
+  "required", "timeoutMs", "changesData"}`), with its limits enforced on the device:
+  at most 16 tools, timeouts of 1 to 30 s, descriptions up to 1,024 characters.
+- `Param(pattern=, min_length=, max_length=)` for string arguments.
+- `roark-device run --tools <path or module>` and `tools = [...]` in the config;
+  `roark-device tools` takes a path. Modules can define `device_tools(config)`.
+- Extra tables in roark-device.toml (`[home_assistant]`) for tool modules, read
+  with `config.section(name)`.
+- `examples/home_assistant`: turn_on, turn_off, set_temperature and get_state over
+  Home Assistant's REST API with a long-lived access token.
+
 ## [0.1.0]
 
 ### Added

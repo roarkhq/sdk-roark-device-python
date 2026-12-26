@@ -847,3 +847,22 @@ async def test_without_the_flag_the_command_sends_no_tools(cli_env, api, tmp_pat
     assert code == 0, capsys.readouterr()
     assert "tools" not in api.first("mint").body
     assert "context" not in api.first("mint").body
+
+
+async def test_the_command_loads_more_than_16_tools_with_session_tools(
+    cli_env, api, tmp_path, capsys
+):
+    scenario_file(tmp_path, "weather", WEATHER)
+    extra = "".join(
+        f"\n@device.tool(name='extra_{i}', description='An extra tool.')\n"
+        f"def extra_{i}() -> str:\n    return 'ok'\n"
+        for i in range(15)
+    )
+    module = tmp_path / "eval_tools.py"
+    module.write_text(
+        module.read_text().replace("device = ToolRegistry()", "device = ToolRegistry(max_tools=64)")
+        + extra
+    )
+    code = await _eval(["weather.toml", "--tools", "eval_tools.py", "--session-tools"])
+    assert code == 0, capsys.readouterr()
+    assert len(api.first("mint").body["tools"]) >= 17

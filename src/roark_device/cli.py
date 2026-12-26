@@ -273,9 +273,20 @@ def _tools(targets: list[str], config: DeviceConfig, *, builtin: bool = False) -
     registry.defaults = builtin_tools()
     # stdout stays the user's own entries, so it can be pasted or piped as JSON. With session
     # tools, the entries as each call sends them (nothing goes on the agent).
-    entries = (
-        [t.session_entry() for t in registry.tools] if config.session_tools else registry.schemas()
-    )
+    if config.session_tools:
+        # What a call would send (session_entries drops what Roark would refuse, with a
+        # warning on stderr), keeping only the user's own tools, not the built-ins.
+        own = [t.name for t in registry.tools]
+        entries = [e for e in registry.session_entries() if e["name"] in own]
+        sent = {e["name"] for e in entries}
+        if left_out := [n for n in own if n not in sent]:
+            print(
+                "Left out of each call (Roark would refuse them; the warnings above say why): "
+                + ", ".join(left_out),
+                file=sys.stderr,
+            )
+    else:
+        entries = registry.schemas()
     print(json.dumps(entries, indent=2))
     if not registry.tools:
         print(
@@ -367,6 +378,11 @@ def _parser() -> argparse.ArgumentParser:
     )
     tools.add_argument("--config", help="path to roark-device.toml")
     tools.add_argument(
+        "--session-tools",
+        action="store_true",
+        help="print the entries as each call sends them (session tools), up to 64",
+    )
+    tools.add_argument(
         "--builtin",
         action="store_true",
         help="print the built-in tools' entries (get_time, get_weather) instead",
@@ -394,7 +410,8 @@ def main(argv: list[str] | None = None) -> int:
                 print(path)
             return 0
         if args.command == "tools":
-            return _tools(args.targets, load_config(args.config), builtin=args.builtin)
+            session = {"session_tools": True} if args.session_tools else {}
+            return _tools(args.targets, load_config(args.config, **session), builtin=args.builtin)
 
         overrides: dict[str, Any] = {
             "input_device": args.input_device,

@@ -374,3 +374,41 @@ async def test_trigger_from_another_thread(api):
     await wait_until(lambda: api.ended == 1)
     device.stop()
     await asyncio.wait_for(runner, 5)
+
+
+class SlowConnection(ScriptedConnection):
+    """The agent's side takes 0.4 s to come up, as Roark's does (seconds, really)."""
+
+    async def connect(self) -> None:
+        await asyncio.sleep(0.4)
+        await super().connect()
+
+
+def speech_then_silence() -> np.ndarray:
+    quiet = np.zeros(1600, dtype=np.int16)  # 100 ms
+    speech = (np.sin(np.arange(4800) / 16_000 * 2 * np.pi * 300) * 8000).astype(np.int16)
+    return np.concatenate((quiet, speech, np.zeros(16_000, dtype=np.int16)))
+
+
+async def test_what_is_said_while_the_call_connects_goes_out_first(api):
+    # "hey Jarvis, what's the weather" in one breath: the question ends before the call is up.
+    device = make_device(
+        api, SlowConnection, audio=MemoryAudio(speech_then_silence(), realtime=True)
+    )
+    result = await asyncio.wait_for(device.talk(), 5)
+    assert result.reason == EndReason.AGENT_ENDED
+    track = device.connections[0].audio_track
+    queued = list(track._queue)
+    loud = [bool(np.abs(f).max() > 1000) for f in queued]
+    # Leading silence trimmed to 200 ms, then the whole 300 ms of speech, in order.
+    assert loud.index(True) <= 10 and sum(loud) >= 14
+    assert not any(loud[: loud.index(True)])
+
+
+async def test_a_call_that_fails_to_start_stops_the_preroll(api):
+    audio = MemoryAudio(realtime=True)
+    device = make_device(api, audio=audio, connect_attempts=1)
+    api.mint_responses = [(503, {"code": "service_unavailable", "message": "down"})]
+    with pytest.raises(RoarkApiError):
+        await asyncio.wait_for(device.talk(), 5)
+    assert not [t for t in asyncio.all_tasks() if t.get_name() == "roark-preroll"]

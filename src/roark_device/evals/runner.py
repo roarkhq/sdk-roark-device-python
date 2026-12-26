@@ -450,6 +450,8 @@ async def run_scenario(
     def ended(_: CallResult) -> None:
         convo.finished.set()
 
+    # Turns start once the call is up; what the wake audio leaves behind is not a turn.
+    device_kwargs.setdefault("preroll_secs", 0.0)
     device = RoarkDevice.from_config(
         cfg,
         audio=mic,

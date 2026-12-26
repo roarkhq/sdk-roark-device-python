@@ -61,10 +61,16 @@ MIC_BUFFER_FRAMES = 15  # 300 ms
 # goes out as silence; the audio after it follows rather than being lost.
 MIC_LATE_SECS = 0.2
 # The track keeps its 20 ms schedule from the first frame. Behind it (after a late block, or
-# a stall), it sends this much faster than real time
+# a stall, or with audio from before the call connected), it sends this much faster than real time
 # until it is back on time, so a delay is caught up rather than kept for the rest of the call.
 MIC_CATCH_UP = 4.0
+# What the microphone hears from the wake word until the call connects goes out first
+# (so "hey Jarvis, what's the weather" in one breath is heard whole), up to this much...
+PREROLL_MAX_SECS = 10.0
+# ...starting this long before the first speech in it (leading silence is not sent).
+PREROLL_LEAD_SECS = 0.2
 _FRAME_SECS = 0.02
+_MIC_HARD_CAP = round(PREROLL_MAX_SECS / _FRAME_SECS) + MIC_BUFFER_FRAMES
 _MIC_POLL_SECS = 0.005
 _DROP_WARNING_SECS = 10.0
 
@@ -141,6 +147,8 @@ def _mic_track_class() -> type:
             self._pending = np.zeros(0, dtype=np.int16)
             self._start: float | None = None
             self._timestamp = 0
+            # Catching up on audio from before the call connected: only the hard bound drops.
+            self._catching_up = False
             # No audio yet, or the microphone stopped: frames go out as silence on time.
             self._starved = True
             self._warned_at: float | None = None
@@ -150,12 +158,16 @@ def _mic_track_class() -> type:
         def _behind(self) -> int:
             """Frames the track owes its schedule."""
             if self._start is None:
-                return 0
+                return max(0, len(self._queue) - 1)  # owed once the first frame goes out
             due = self._start + self._timestamp / WEBRTC_RATE
             return max(0, int((self._clock() - due) / _FRAME_SECS))
 
         def push(self, frame: Pcm) -> None:
             self._queue.append(frame)
+            # Not sending yet, or catching up on what was said while connecting (and what
+            # came meanwhile): nothing is late yet, so nothing is dropped, up to a hard bound.
+            if (self._start is None or self._catching_up) and len(self._queue) <= _MIC_HARD_CAP:
+                return
             # Room for what the track owes its schedule, but only so much: a consumer that
             # cannot keep up even at MIC_CATCH_UP must not let the delay grow without end.
             cap = MIC_BUFFER_FRAMES + min(self._behind(), MIC_BUFFER_FRAMES)
@@ -171,6 +183,15 @@ def _mic_track_class() -> type:
                         MIC_BUFFER_FRAMES * 20,
                         self.dropped,
                     )
+
+        def preload(self, frames: Sequence[Pcm]) -> None:
+            """Audio from before the call connected: it goes out first, faster than real time."""
+            if not frames:
+                return
+            self._queue.extendleft(reversed(list(frames)))
+            if self._start is not None:  # before then, the first frame counts it as owed
+                self._start -= len(frames) * _FRAME_SECS
+                self._catching_up = True
 
         async def _late_frame(self) -> bool:
             """Wait for audio that is due but not here yet; False if the microphone stopped."""
@@ -188,7 +209,12 @@ def _mic_track_class() -> type:
             if self.readyState != "live":
                 raise MediaStreamError
             if self._start is None:
-                self._start = self._clock()
+                # Whatever was queued before WebRTC asked for the first frame (what was said
+                # while connecting, and what came while the connection started its audio)
+                # is owed: it is caught up, not kept as delay for the rest of the call.
+                owed = max(0, len(self._queue) - 1)  # all but the frame going out now
+                self._start = self._clock() - owed * _FRAME_SECS
+                self._catching_up = owed > 1
             else:
                 self._timestamp += _WEBRTC_FRAME
                 wait = self._start + self._timestamp / WEBRTC_RATE - self._clock()
@@ -202,6 +228,8 @@ def _mic_track_class() -> type:
                         break
                     continue
                 self._pending = np.concatenate((self._pending, self._up(self._queue.popleft())))
+            if self._catching_up and self._behind() <= 1:
+                self._catching_up = False
             if self._pending.size >= _WEBRTC_FRAME:
                 self._starved = False
                 data = self._pending[:_WEBRTC_FRAME]
@@ -240,6 +268,56 @@ def matches_stop_phrase(text: str, phrases: Sequence[str]) -> bool:
     return False
 
 
+def trim_preroll(
+    frames: Sequence[Pcm], speech_dbfs: float = SPEECH_DBFS, lead_secs: float = PREROLL_LEAD_SECS
+) -> list[Pcm]:
+    """The pre-roll from just before its first speech; nothing if no one spoke."""
+    first = next((i for i, f in enumerate(frames) if dbfs(f) > speech_dbfs), None)
+    if first is None:
+        return []
+    return list(frames[max(0, first - round(lead_secs / _FRAME_SECS)) :])
+
+
+class SpeechBuffer:
+    """Keeps what the microphone hears while a call connects, for the call to send first.
+
+    ``start()`` when the call starts connecting; the call takes the frames once its
+    audio is up (``take()``). With ``half_duplex``, what it hears while the speaker
+    plays (the wake tone) is kept as silence, as in the call.
+    """
+
+    def __init__(
+        self, audio: AudioIO, max_secs: float = PREROLL_MAX_SECS, *, half_duplex: bool = False
+    ) -> None:
+        self.audio = audio
+        self.half_duplex = half_duplex
+        self.frames: collections.deque[Pcm] = collections.deque(
+            maxlen=max(1, round(max_secs / _FRAME_SECS))
+        )
+        self._task: asyncio.Task[None] | None = None
+
+    def start(self) -> None:
+        self.audio.drain_input()
+        self._task = asyncio.create_task(self._read(), name="roark-preroll")
+
+    async def _read(self) -> None:
+        quiet = silence(FRAME_SAMPLES)
+        while True:
+            frame = await self.audio.read()
+            self.frames.append(quiet if self.half_duplex and self.audio.is_playing else frame)
+
+    async def take(self) -> list[Pcm]:
+        """Stop listening and hand over what was heard."""
+        if self._task is not None:
+            self._task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._task
+            self._task = None
+        frames = list(self.frames)
+        self.frames.clear()
+        return frames
+
+
 class Call:
     def __init__(
         self,
@@ -256,8 +334,10 @@ class Call:
         status_poll_secs: float = STATUS_POLL_SECS,
         speech_dbfs: float = SPEECH_DBFS,
         mic_track_factory: Callable[[], Any] | None = None,
+        preroll: SpeechBuffer | None = None,
     ) -> None:
         self.session = session
+        self.preroll = preroll
         self.audio = audio
         self.tools = tools if tools is not None else ToolRegistry()
         self.on_event = on_event
@@ -429,7 +509,16 @@ class Call:
     # --- audio ----------------------------------------------------------------------------------
 
     async def _send_microphone(self, mic: Any) -> None:
-        self.audio.drain_input()
+        if self.preroll is None:
+            self.audio.drain_input()
+        else:
+            frames = trim_preroll(await self.preroll.take(), self.speech_dbfs)
+            if frames:
+                logger.info(
+                    "Sending %.1f s heard while the call connected", len(frames) * _FRAME_SECS
+                )
+                self._touch()
+                mic.preload(frames)
         quiet = silence(FRAME_SAMPLES)
         while True:
             frame = await self.audio.read()

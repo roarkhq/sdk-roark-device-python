@@ -14,7 +14,10 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   ends seconds before the call is up. Up to 10 s is kept (`preroll_secs` on
   `RoarkDevice`; 0 drops it, as before), from 200 ms before its first speech; with
   half duplex, the wake tone is kept as silence. `roark-device eval` keeps it off,
-  because its turns start once the call is up.
+  because its turns start once the call is up. A negative or non-finite
+  `preroll_secs` is a `ConfigError`. Until the pre-roll has gone out, only a bound
+  sized from it drops audio (the oldest first); a consumer that cannot keep up with
+  the catch-up gets the usual cap after twice the owed frames.
 - `roark-device run --session-tools` and `roark-device eval --session-tools`, or
   `session_tools = true` in roark-device.toml (`DeviceConfig.session_tools`), send the
   `--tools` as session tools, with up to 64 loaded; `RoarkDevice.from_config` follows

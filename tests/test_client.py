@@ -412,3 +412,11 @@ async def test_a_call_that_fails_to_start_stops_the_preroll(api):
     with pytest.raises(RoarkApiError):
         await asyncio.wait_for(device.talk(), 5)
     assert not [t for t in asyncio.all_tasks() if t.get_name() == "roark-preroll"]
+
+
+@pytest.mark.parametrize("secs", [-1.0, float("nan"), float("inf")])
+def test_preroll_secs_must_be_a_real_length(secs):
+    from roark_device.errors import ConfigError
+
+    with pytest.raises(ConfigError):
+        RoarkDevice(api_key=API_KEY, agent_id=AGENT, preroll_secs=secs)

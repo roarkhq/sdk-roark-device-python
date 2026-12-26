@@ -70,7 +70,11 @@ PREROLL_MAX_SECS = 10.0
 # ...starting this long before the first speech in it (leading silence is not sent).
 PREROLL_LEAD_SECS = 0.2
 _FRAME_SECS = 0.02
-_MIC_HARD_CAP = round(PREROLL_MAX_SECS / _FRAME_SECS) + MIC_BUFFER_FRAMES
+# Before the track sends anything, it holds at most this much (and what is preloaded).
+_MIC_PRESTART_FRAMES = 50  # 1 s
+# A catch-up may take this many times the frames it owes before it ends regardless (at
+# 4x it needs 4/3 of them): a consumer that cannot keep up gets the usual cap after that.
+_CATCH_UP_BUDGET = 2
 _MIC_POLL_SECS = 0.005
 _DROP_WARNING_SECS = 10.0
 
@@ -147,8 +151,11 @@ def _mic_track_class() -> type:
             self._pending = np.zeros(0, dtype=np.int16)
             self._start: float | None = None
             self._timestamp = 0
-            # Catching up on audio from before the call connected: only the hard bound drops.
+            # Catching up on audio from before the call connected: only the hard bound drops,
+            # for at most _catch_up_left more frames.
             self._catching_up = False
+            self._catch_up_left = 0
+            self._hard_cap = _MIC_PRESTART_FRAMES
             # No audio yet, or the microphone stopped: frames go out as silence on time.
             self._starved = True
             self._warned_at: float | None = None
@@ -156,21 +163,25 @@ def _mic_track_class() -> type:
             self.dropped = 0  # microphone frames dropped because the buffer was full
 
         def _behind(self) -> int:
-            """Frames the track owes its schedule."""
+            """Frames the track owes its schedule (none before it sends)."""
             if self._start is None:
-                return max(0, len(self._queue) - 1)  # owed once the first frame goes out
+                return 0
             due = self._start + self._timestamp / WEBRTC_RATE
             return max(0, int((self._clock() - due) / _FRAME_SECS))
 
         def push(self, frame: Pcm) -> None:
             self._queue.append(frame)
-            # Not sending yet, or catching up on what was said while connecting (and what
-            # came meanwhile): nothing is late yet, so nothing is dropped, up to a hard bound.
-            if (self._start is None or self._catching_up) and len(self._queue) <= _MIC_HARD_CAP:
-                return
-            # Room for what the track owes its schedule, but only so much: a consumer that
-            # cannot keep up even at MIC_CATCH_UP must not let the delay grow without end.
-            cap = MIC_BUFFER_FRAMES + min(self._behind(), MIC_BUFFER_FRAMES)
+            if self._start is None or self._catching_up:
+                # Not sending yet, or catching up on what was said while connecting (and
+                # what came meanwhile): nothing is late yet, so only the hard bound drops.
+                cap = self._hard_cap
+            else:
+                # Room for what the track owes its schedule, but only so much: a consumer
+                # that cannot keep up even at MIC_CATCH_UP must not let the delay grow.
+                cap = MIC_BUFFER_FRAMES + min(self._behind(), MIC_BUFFER_FRAMES)
+            self._drop_to(cap)
+
+        def _drop_to(self, cap: int) -> None:
             while len(self._queue) > cap:
                 self._queue.popleft()
                 self.dropped += 1
@@ -189,9 +200,15 @@ def _mic_track_class() -> type:
             if not frames:
                 return
             self._queue.extendleft(reversed(list(frames)))
+            self._hard_cap = max(self._hard_cap, len(self._queue) + 2 * MIC_BUFFER_FRAMES)
             if self._start is not None:  # before then, the first frame counts it as owed
                 self._start -= len(frames) * _FRAME_SECS
-                self._catching_up = True
+                self._begin_catch_up(len(frames))
+
+        def _begin_catch_up(self, owed: int) -> None:
+            self._catching_up = True
+            self._catch_up_left += _CATCH_UP_BUDGET * owed
+            self._hard_cap = max(self._hard_cap, len(self._queue) + 2 * MIC_BUFFER_FRAMES)
 
         async def _late_frame(self) -> bool:
             """Wait for audio that is due but not here yet; False if the microphone stopped."""
@@ -214,7 +231,8 @@ def _mic_track_class() -> type:
                 # is owed: it is caught up, not kept as delay for the rest of the call.
                 owed = max(0, len(self._queue) - 1)  # all but the frame going out now
                 self._start = self._clock() - owed * _FRAME_SECS
-                self._catching_up = owed > 1
+                if owed > 1:
+                    self._begin_catch_up(owed)
             else:
                 self._timestamp += _WEBRTC_FRAME
                 wait = self._start + self._timestamp / WEBRTC_RATE - self._clock()
@@ -228,8 +246,14 @@ def _mic_track_class() -> type:
                         break
                     continue
                 self._pending = np.concatenate((self._pending, self._up(self._queue.popleft())))
-            if self._catching_up and self._behind() <= 1:
-                self._catching_up = False
+            if self._catching_up:
+                self._catch_up_left -= 1
+                if self._behind() <= 1 or self._catch_up_left <= 0:
+                    # On time again, or out of budget (a consumer slower than the catch-up):
+                    # the usual cap from here.
+                    self._catching_up = False
+                    self._catch_up_left = 0
+                    self._drop_to(MIC_BUFFER_FRAMES + min(self._behind(), MIC_BUFFER_FRAMES))
             if self._pending.size >= _WEBRTC_FRAME:
                 self._starved = False
                 data = self._pending[:_WEBRTC_FRAME]
@@ -310,8 +334,14 @@ class SpeechBuffer:
         """Stop listening and hand over what was heard."""
         if self._task is not None:
             self._task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
+            try:
                 await self._task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                # The microphone failed while the call connected: the call goes on with what
+                # was heard, and the error is not raised over the call's own outcome.
+                logger.exception("Reading the microphone while the call connected failed")
             self._task = None
         frames = list(self.frames)
         self.frames.clear()

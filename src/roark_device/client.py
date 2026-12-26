@@ -23,6 +23,7 @@ import dataclasses
 import enum
 import inspect
 import logging
+import math
 import random
 import threading
 from collections.abc import Awaitable, Callable, Sequence
@@ -145,6 +146,8 @@ class RoarkDevice:
         self.stop_phrases = list(stop_phrases)
         # What is said from the wake word until the call connects goes out first, up to
         # this much (0: dropped, as before 0.4).
+        if not math.isfinite(preroll_secs) or preroll_secs < 0:
+            raise ConfigError(f"preroll_secs must be 0 or more seconds, not {preroll_secs!r}")
         self.preroll_secs = preroll_secs
         self.connect_attempts = max(1, connect_attempts)
         self.backoff = backoff or Backoff()

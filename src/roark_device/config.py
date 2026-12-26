@@ -43,6 +43,9 @@ class DeviceConfig:
     # The Roark app, for a link to each conversation. Known for the public API; set it
     # when base_url points elsewhere, or no link is printed.
     app_url: str | None = None
+    # The device's IANA time zone ("Europe/Malta"), sent with each call so the agent
+    # knows the local time. Detected when unset: $TZ, /etc/timezone, /etc/localtime.
+    timezone: str | None = None
 
     # "hey_jarvis" (or another pre-trained openWakeWord name), a path to an .onnx model,
     # "push-to-talk", or "porcupine".
@@ -103,6 +106,7 @@ _ENV: dict[str, str] = {
     "ROARK_AGENT_ID": "agent_id",
     "ROARK_BASE_URL": "base_url",
     "ROARK_WAKE_WORD": "wake_word",
+    "ROARK_TIMEZONE": "timezone",
     "PICOVOICE_ACCESS_KEY": "porcupine_access_key",
 }
 
@@ -179,4 +183,12 @@ def load_config(path: str | Path | None = None, **overrides: Any) -> DeviceConfi
     config.sections = sections
     if config.connect_attempts < 1:
         raise ConfigError("connect_attempts must be at least 1")
+    if config.timezone is not None:
+        from roark_device.local_time import valid_timezone
+
+        config.timezone = config.timezone.strip() or None
+        if config.timezone is not None and not valid_timezone(config.timezone):
+            raise ConfigError(
+                f"timezone: {config.timezone!r} is not an IANA time zone (e.g. Europe/Malta)"
+            )
     return config

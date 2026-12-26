@@ -39,6 +39,7 @@ from roark_device.errors import (
     is_config_refusal,
 )
 from roark_device.links import app_url_for, conversation_url
+from roark_device.local_time import detect_timezone, utc_offset_minutes
 from roark_device.signaling import (
     DEFAULT_BASE_URL,
     ConnectionFactory,
@@ -103,6 +104,7 @@ class RoarkDevice:
         app_url: str | None = None,
         on_call_started: Callable[[DeviceSession], Awaitable[None] | None] | None = None,
         on_call_ended: Callable[[CallResult], Awaitable[None] | None] | None = None,
+        timezone: str | None = None,
     ) -> None:
         if not api_key:
             raise ConfigError("api_key is required")
@@ -115,6 +117,8 @@ class RoarkDevice:
         self.app_url = app_url_for(self.base_url, app_url)
         self.on_call_started = on_call_started
         self.on_call_ended = on_call_ended
+        # The IANA zone sent with each mint; None detects it then (see roark_device.local_time).
+        self.timezone = timezone
         self._audio = audio
         self._wake_word = wake_word
         self.half_duplex = half_duplex
@@ -168,6 +172,7 @@ class RoarkDevice:
             connect_attempts=config.connect_attempts,
             backoff=Backoff(config.backoff_initial_secs, config.backoff_max_secs),
             app_url=config.app_url,
+            timezone=config.timezone,
             **kwargs,
         )
         device.registry.extend(tools.tools)
@@ -189,7 +194,13 @@ class RoarkDevice:
 
     async def connect(self) -> DeviceSession:
         """Mint a device conversation and join it. One attempt; raises on failure."""
-        conversation = await mint_device_conversation(self.base_url, self.api_key, self.agent_id)
+        conversation = await mint_device_conversation(
+            self.base_url,
+            self.api_key,
+            self.agent_id,
+            timezone=detect_timezone(self.timezone),
+            utc_offset_minutes=utc_offset_minutes(),
+        )
         logger.info("Minted conversation %s", conversation.id)
         session = await join_device_session(
             self.base_url, conversation.client_token, connection_factory=self._connection_factory

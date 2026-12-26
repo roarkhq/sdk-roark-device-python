@@ -130,6 +130,14 @@ class DeviceSession:
     conversation_id: str | None = None
 
 
+def _refuses_fields(error: RoarkApiError, fields: list[str]) -> bool:
+    """Whether a refusal is a 400 that names one of ``fields`` (an API that predates them)."""
+    if error.status != 400:
+        return False
+    text = f"{error.message} {error.body}".lower()
+    return any(f.lower() in text for f in fields)
+
+
 def _headers(extra: dict[str, str] | None = None) -> dict[str, str]:
     headers = {"User-Agent": USER_AGENT}
     if extra:
@@ -175,32 +183,57 @@ async def _request(
         raise RoarkApiError(f"{type(e).__name__}: {e}", step=step) from e
 
 
+# Mint-body fields older customer APIs refuse; a 400 naming one is retried without them.
+LOCAL_TIME_FIELDS = ("timezone", "utcOffsetMinutes")
+
+
 async def mint_device_conversation(
     base_url: str,
     api_key: str,
     agent_id: str,
     *,
     client_token_ttl_seconds: int | None = None,
+    timezone: str | None = None,
+    utc_offset_minutes: int | None = None,
     http: aiohttp.ClientSession | None = None,
 ) -> DeviceConversation:
-    """Mint a device conversation with the agent. Raises RoarkApiError."""
+    """Mint a device conversation with the agent. Raises RoarkApiError.
+
+    ``timezone`` (IANA) and ``utc_offset_minutes`` tell the agent the device's local
+    time. An API from before they existed refuses them with a 400; the mint is then
+    sent once more without them.
+    """
     body: dict[str, Any] = {"modality": "voice", "channel": "device"}
     if client_token_ttl_seconds is not None:
         body["clientTokenTtlSeconds"] = client_token_ttl_seconds
+    if timezone is not None:
+        body["timezone"] = timezone
+    if utc_offset_minutes is not None:
+        body["utcOffsetMinutes"] = utc_offset_minutes
     own = http is None
     client = http or aiohttp.ClientSession(
         timeout=aiohttp.ClientTimeout(total=REQUEST_TIMEOUT_SECS)
     )
+    url = f"{base_url.rstrip('/')}/v1/agent/{agent_id}/conversations"
+    headers = {"Authorization": f"Bearer {api_key}"}
     try:
-        created = await _request(
-            client,
-            "POST",
-            f"{base_url.rstrip('/')}/v1/agent/{agent_id}/conversations",
-            step="mint",
-            ok=(200, 201),
-            headers={"Authorization": f"Bearer {api_key}"},
-            json=body,
-        )
+        try:
+            created = await _request(
+                client, "POST", url, step="mint", ok=(200, 201), headers=headers, json=body
+            )
+        except RoarkApiError as e:
+            sent = [f for f in LOCAL_TIME_FIELDS if f in body]
+            if not sent or not _refuses_fields(e, sent):
+                raise
+            logger.info(
+                "Roark's API does not take %s yet; minting without the device's local time",
+                " or ".join(sent),
+            )
+            for f in sent:
+                body.pop(f)
+            created = await _request(
+                client, "POST", url, step="mint", ok=(200, 201), headers=headers, json=body
+            )
     finally:
         if own:
             await client.close()

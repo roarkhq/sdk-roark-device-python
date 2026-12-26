@@ -6,6 +6,9 @@ input_device = "USB"
 output_device = "USB"
 half_duplex = true
 silence_timeout_secs = 20
+# The agent is told the local time at the start of each call; set this if the Pi's
+# system time zone is not yours (sudo raspi-config sets it).
+# timezone = "Europe/Malta"
 
 # Device tools to offer on every call. A relative path is relative to this file.
 tools = ["home_assistant.py"]

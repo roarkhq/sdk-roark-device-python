@@ -95,6 +95,7 @@ See [`deploy/roark-device.toml.example`](deploy/roark-device.toml.example) for e
 | `max_call_secs` | `600` | Ends any call after this long |
 | `stop_phrases` | `goodbye`, `stop listening`, … | Saying one ends the call |
 | `app_url` | `https://platform.roark.ai` for the public API | Where the printed conversation links point |
+| `timezone` | detected | The device's IANA time zone (`Europe/Malta`), so the agent knows the local time. Also `$ROARK_TIMEZONE`. See [Local time](#local-time) |
 
 Keep the API key out of the TOML file. Put it in the environment, or in a systemd `EnvironmentFile` only the service can read (below).
 
@@ -202,6 +203,12 @@ The device answers two tools on its own, so an agent made from Roark's Home assi
 - `get_weather(location)`: the current weather for a city, from [Open-Meteo](https://open-meteo.com) (no API key; it gives up after 8 s).
 
 A built-in only answers when the agent calls a tool by that name and none of your `--tools` modules defines it. Define `get_time` or `get_weather` yourself and yours is used instead. A tool that is neither yours nor built in still gets an error result. `roark-device tools` lists the built-ins your tools leave in place (on stderr, apart from your own entries), and `roark-device tools --builtin` prints their entries to add to an agent that does not have them yet.
+
+### Local time
+
+Roark tells the agent the device's local time when each session starts, so it can answer "what time is it?" or "what day is it?" without a tool call. With each call the device sends its time zone (an IANA name such as `Europe/Malta`) and its current offset from UTC. The zone is `timezone` in roark-device.toml (or `$ROARK_TIMEZONE`) when set. Otherwise the device detects it from `$TZ`, `/etc/timezone`, the `/etc/localtime` link, and [`tzlocal`](https://pypi.org/project/tzlocal/) if installed. `roark-device run` prints which zone it found. If none is found, only the UTC offset is sent: set `timezone` then, so the agent gets daylight saving changes right. On a Pi, `sudo raspi-config` → Localisation Options → Timezone sets the system zone.
+
+Against a Roark API from before this, the device mints again without these fields, logs one line saying so, and the call goes ahead. The agent then falls back to `get_time` when it has the tool.
 
 ## Evals: scripted conversations
 

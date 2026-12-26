@@ -68,6 +68,11 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Changed
 
+- Starting a call is a little faster. The mint and the session share one HTTP client,
+  so one TLS handshake per call rather than two (`join_device_session(http=...)`,
+  which the session closes when it ends). The agent's offer is polled every 50 ms
+  rather than every 250 ms (`OFFER_POLL_SECS`), because from a home connection each
+  poll is already a 0.2 to 0.5 s round trip.
 - `AgentEvent` now includes `OtherEvent`. Code that matches the union exhaustively
   (a `match` or an `isinstance` chain with an `assert_never`) needs a case for it.
 - When the API refuses optional fields it does not know (the local time, `tools`,

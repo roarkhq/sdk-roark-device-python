@@ -49,7 +49,9 @@ DEFAULT_ICE_SERVERS: tuple[str, ...] = ("stun:stun.l.google.com:19302",)
 # The agent's offer arrives within a few seconds of /connect; the API holds /connect
 # for at most about 20s.
 OFFER_WAIT_SECS = 25.0
-OFFER_POLL_SECS = 0.25
+# Each poll is a round trip to the API (0.2 to 0.5 s from a home connection), so the next
+# one goes almost straight away: waiting longer only adds to the time the offer sits there.
+OFFER_POLL_SECS = 0.05
 REQUEST_TIMEOUT_SECS = 30.0
 END_TIMEOUT_SECS = 5.0
 
@@ -281,6 +283,11 @@ def session_fields(tools: list[dict[str, Any]] | None, context: str | None) -> d
     return fields
 
 
+def new_http_client() -> aiohttp.ClientSession:
+    """A client for the Roark API, as the mint and the session use it."""
+    return aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=REQUEST_TIMEOUT_SECS))
+
+
 async def mint_device_conversation(
     base_url: str,
     api_key: str,
@@ -311,9 +318,7 @@ async def mint_device_conversation(
         body["utcOffsetMinutes"] = utc_offset_minutes
     body.update(session_fields(tools, context))
     own = http is None
-    client = http or aiohttp.ClientSession(
-        timeout=aiohttp.ClientTimeout(total=REQUEST_TIMEOUT_SECS)
-    )
+    client = http or new_http_client()
     url = f"{base_url.rstrip('/')}/v1/agent/{agent_id}/conversations"
     headers = {"Authorization": f"Bearer {api_key}"}
     try:
@@ -382,8 +387,13 @@ async def join_device_session(
     offer_poll_secs: float = OFFER_POLL_SECS,
     tools: list[dict[str, Any]] | None = None,
     context: str | None = None,
+    http: aiohttp.ClientSession | None = None,
 ) -> DeviceSession:
     """Open the session, start the hosted agent, answer its offer.
+
+    ``http``: a client to use (the one the mint used, so the session's requests reuse its
+    connection instead of a new TLS handshake). The session takes it over and closes it
+    when it ends, or when the join fails.
 
     ``tools`` and ``context``, when given, go with the connect and replace the ones sent
     at mint (a fresh home snapshot at wake, say). Raises RoarkApiError when the API
@@ -392,7 +402,7 @@ async def join_device_session(
     """
     make_connection = connection_factory or pipecat_connection
     base = base_url.rstrip("/")
-    http = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=REQUEST_TIMEOUT_SECS))
+    http = http or new_http_client()
     try:
         opened = _data(
             await _request(

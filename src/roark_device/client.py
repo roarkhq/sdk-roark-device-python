@@ -56,6 +56,7 @@ from roark_device.signaling import (
     DeviceSession,
     join_device_session,
     mint_device_conversation,
+    new_http_client,
 )
 from roark_device.tools import MAX_DEVICE_TOOLS, MAX_SESSION_TOOLS, ToolRegistry
 from roark_device.wakeword.base import WakeWordEngine
@@ -268,20 +269,30 @@ class RoarkDevice:
         """Mint a device conversation and join it. One attempt; raises on failure."""
         tools = self.registry.session_entries() if self.session_tools else None
         context = await self._context_text()
-        conversation = await mint_device_conversation(
-            self.base_url,
-            self.api_key,
-            self.agent_id,
-            timezone=detect_timezone(self.timezone),
-            utc_offset_minutes=utc_offset_minutes(),
-            tools=tools,
-            context=context,
-        )
+        # One client for the mint and the session: one TLS handshake per call, not two.
+        http = new_http_client()
+        try:
+            conversation = await mint_device_conversation(
+                self.base_url,
+                self.api_key,
+                self.agent_id,
+                timezone=detect_timezone(self.timezone),
+                utc_offset_minutes=utc_offset_minutes(),
+                tools=tools,
+                context=context,
+                http=http,
+            )
+        except BaseException:
+            await http.close()
+            raise
         logger.info("Minted conversation %s", conversation.id)
         # The mint already carries them; connect sends them only for a session opened ahead
         # of the wake (not done here yet), where they would replace the mint's.
         session = await join_device_session(
-            self.base_url, conversation.client_token, connection_factory=self._connection_factory
+            self.base_url,
+            conversation.client_token,
+            connection_factory=self._connection_factory,
+            http=http,
         )
         session.conversation_id = conversation.id or session.session_id
         return session

@@ -52,6 +52,9 @@ OFFER_WAIT_SECS = 25.0
 # Each poll is a round trip to the API (0.2 to 0.5 s from a home connection), so the next
 # one goes almost straight away: waiting longer only adds to the time the offer sits there.
 OFFER_POLL_SECS = 0.05
+# The offer poll asks the API to hold it until the offer is stored (a long-poll; the API
+# caps the wait at 10 s). An API without it answers at once, and the loop above polls.
+OFFER_LONG_POLL_MS = 8000
 REQUEST_TIMEOUT_SECS = 30.0
 END_TIMEOUT_SECS = 5.0
 
@@ -232,10 +235,13 @@ async def _request(
     ok: tuple[int, ...],
     headers: dict[str, str],
     json: Any = None,
+    params: dict[str, str] | None = None,
 ) -> Any:
     """One API call; a refusal or a network failure becomes a RoarkApiError."""
     try:
-        async with http.request(method, url, headers=_headers(headers), json=json) as resp:
+        async with http.request(
+            method, url, headers=_headers(headers), json=json, params=params
+        ) as resp:
             body = await _json(resp)
             if resp.status not in ok:
                 raise api_error_of(
@@ -552,7 +558,15 @@ async def _wait_for_offer(
             failure = connecting.exception()
             if failure is not None:
                 raise failure
-        body = await _request(http, "GET", path, step="poll", ok=(200,), headers=auth)
+        body = await _request(
+            http,
+            "GET",
+            path,
+            step="poll",
+            ok=(200,),
+            headers=auth,
+            params={"waitMs": str(OFFER_LONG_POLL_MS)},
+        )
         data = _data(body, "poll")
         if data.get("status") in ("ENDED", "FAILED"):
             raise SessionJoinError(

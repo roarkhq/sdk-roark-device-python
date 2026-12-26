@@ -30,6 +30,7 @@ class Call:
     step: str
     headers: dict[str, str]
     body: Any
+    query: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -78,7 +79,7 @@ class FakeRoarkApi:
 
     async def _record(self, step: str, request: web.Request) -> Any:
         body = await request.json() if request.can_read_body else None
-        self.calls.append(Call(step, dict(request.headers), body))
+        self.calls.append(Call(step, dict(request.headers), body, dict(request.query)))
         return body
 
     async def mint(self, request: web.Request) -> web.Response:

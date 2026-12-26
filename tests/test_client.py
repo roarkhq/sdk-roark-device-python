@@ -453,3 +453,13 @@ async def test_a_failed_mint_closes_the_http_client(api, http_clients):
     with pytest.raises(RoarkApiError):
         await asyncio.wait_for(device.talk(), 5)
     assert http_clients and all(c.closed for c in http_clients)
+
+
+async def test_the_offer_poll_asks_for_a_long_poll(api):
+    device = make_device(api)
+    await asyncio.wait_for(device.talk(), 5)
+    polls = [c for c in api.calls if c.step == "poll"]
+    offer_polls = [c for c in polls if c.query.get("waitMs") == "8000"]
+    assert offer_polls and polls[0].query == {"waitMs": "8000"}
+    # Without the parameter (an API from before it) the loop still found the offer.
+    assert api.count("answer") == 1

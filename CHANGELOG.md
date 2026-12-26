@@ -18,6 +18,31 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   button or a tap on a screen. It counts only while `run()` is listening and returns
   whether it was taken; a trigger during a call is dropped. It is safe from any
   thread. The log says `Triggered` rather than `Wake word (...)`.
+- Session tools: `RoarkDevice(session_tools=True)` sends the device's tools with
+  each call (`tools` on the mint), as full JSON Schemas, for an agent that takes
+  its device tools from the device. Up to 64 tools (`MAX_SESSION_TOOLS`) instead
+  of 16, and nothing to configure on the agent. `Tool.session_entry()`,
+  `ToolRegistry.session_entries()`, `ToolRegistry(max_tools=...)` and
+  `load_all(..., max_tools=...)` are the pieces.
+- `RoarkDevice(context=...)`: text for the agent's prompt with each call, either
+  a string or a function called at each call. An async function runs on the event
+  loop and a plain one in a worker thread. Either gets 3 s (`CONTEXT_TIMEOUT_SECS`),
+  and a result that is not a string is logged and left out. It is cut to 8 KB.
+- `mint_device_conversation` and `join_device_session` take `tools=` and
+  `context=`. On connect they replace the values from the mint, which is meant for
+  a session opened ahead of the wake.
+- `OtherEvent`: an event type this version does not know (for example
+  `turn_state`) reaches `on_event` instead of being dropped.
+
+### Changed
+
+- `AgentEvent` now includes `OtherEvent`. Code that matches the union exhaustively
+  (a `match` or an `isinstance` chain with an `assert_never`) needs a case for it.
+- When the API refuses optional fields it does not know (the local time, `tools`,
+  `context`), only those fields are dropped before the request is sent again, one
+  retry per field. Only a 400 saying the key is unrecognized counts; any other 400
+  that mentions a field (an invalid value, say) is a real refusal. The log line now
+  reads "sending mint without them".
 
 ## [0.3.0] - 2026-12-26
 

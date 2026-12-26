@@ -50,6 +50,8 @@ class FakeRoarkApi:
     mint_gate: asyncio.Event | None = None
     open_response: tuple[int, Any] | None = None
     connect_response: tuple[int, Any] | None = None
+    # connect: answered with these first, one per request, before the usual behaviour.
+    connect_refusals: list[tuple[int, Any]] = field(default_factory=list)
     offer_after_polls: int = 1
     never_offer: bool = False
     status_before_offer: str = "SIGNALING"
@@ -135,6 +137,9 @@ class FakeRoarkApi:
 
     async def connect(self, request: web.Request) -> web.Response:
         await self._record("connect", request)
+        if self.connect_refusals:
+            status, body = self.connect_refusals.pop(0)
+            return web.json_response(body, status=status)
         if self.connect_response is not None:
             return web.json_response(self.connect_response[1], status=self.connect_response[0])
         # Held open until the agent has the answer, as the API does (or the session ends).

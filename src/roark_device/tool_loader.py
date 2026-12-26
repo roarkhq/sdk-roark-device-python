@@ -24,7 +24,7 @@ from typing import Any
 
 from roark_device.config import DeviceConfig
 from roark_device.errors import ConfigError
-from roark_device.tools import Tool, ToolDefinitionError, ToolRegistry
+from roark_device.tools import MAX_DEVICE_TOOLS, Tool, ToolDefinitionError, ToolRegistry
 
 HOOK = "device_tools"
 
@@ -114,9 +114,17 @@ def load_tools(target: str, config: DeviceConfig | None = None) -> list[Tool]:
     return tools
 
 
-def load_all(targets: Iterable[str], config: DeviceConfig | None = None) -> ToolRegistry:
-    """One registry holding every target's tools (at most ``MAX_DEVICE_TOOLS``, no duplicates)."""
-    registry = ToolRegistry()
+def load_all(
+    targets: Iterable[str],
+    config: DeviceConfig | None = None,
+    *,
+    max_tools: int = MAX_DEVICE_TOOLS,
+) -> ToolRegistry:
+    """One registry holding every target's tools (at most ``max_tools``, no duplicates).
+
+    ``MAX_DEVICE_TOOLS`` by default; ``MAX_SESSION_TOOLS`` for a device sending session tools.
+    """
+    registry = ToolRegistry(max_tools=max_tools)
     for target in targets:
         try:
             registry.extend(load_tools(target, config))

@@ -14,6 +14,7 @@ from roark_device.events import (
     FlowStepEvent,
     HandoffEvent,
     NamedEvent,
+    OtherEvent,
     ToolCallEvent,
     TranscriptEvent,
     TurnLatencyEvent,
@@ -38,10 +39,19 @@ def test_the_type_set_matches_the_web_sdk():
 
 
 @pytest.mark.parametrize(
-    "data", ["ping", "ping 123", "pong", "{not json", "[]", "3", '{"type": 5}', '{"type": "new"}']
+    "data", ["ping", "ping 123", "pong", "{not json", "[]", "3", '{"type": 5}', '{"type": ""}']
 )
 def test_non_events_are_dropped(data):
     assert parse_agent_event(data) is None
+
+
+def test_an_unknown_event_type_comes_through_as_other():
+    message = {"type": "turn_state", "v": 1, "ts": 1700000000000, "state": "thinking"}
+    event = parse_agent_event(json.dumps(message))
+    assert isinstance(event, OtherEvent)
+    assert event.type == "turn_state"
+    assert event.v == 1 and event.ts == 1700000000000
+    assert event.raw == message
 
 
 def test_connected_snapshot():

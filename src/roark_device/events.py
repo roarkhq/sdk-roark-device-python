@@ -130,6 +130,18 @@ class NamedEvent(AgentEventBase):
     type: Literal["event"] = "event"
 
 
+@dataclass(frozen=True)
+class OtherEvent(AgentEventBase):
+    """An event type this version of the SDK does not know (for example ``turn_state``).
+
+    Delivered so a device can use a new event as soon as Roark sends it, without
+    waiting for an SDK release. ``type`` is its name on the data channel and ``raw``
+    the whole message.
+    """
+
+    type: str
+
+
 AgentEvent = (
     ConnectedEvent
     | TranscriptEvent
@@ -142,6 +154,7 @@ AgentEvent = (
     | ErrorEvent
     | TurnLatencyEvent
     | NamedEvent
+    | OtherEvent
 )
 
 AGENT_EVENT_TYPES: frozenset[str] = frozenset(
@@ -212,7 +225,7 @@ def parse_agent_event(data: Any) -> AgentEvent | None:
     if not isinstance(data, dict):
         return None
     kind = data.get("type")
-    if not isinstance(kind, str) or kind not in AGENT_EVENT_TYPES:
+    if not isinstance(kind, str) or not kind:
         return None
     v = data.get("v")
     base: dict[str, Any] = {
@@ -220,6 +233,8 @@ def parse_agent_event(data: Any) -> AgentEvent | None:
         "ts": _num(data.get("ts")),
         "raw": data,
     }
+    if kind not in AGENT_EVENT_TYPES:
+        return OtherEvent(**base, type=kind)
     if kind == "connected":
         rate = _num(data.get("sampleRate"))
         return ConnectedEvent(

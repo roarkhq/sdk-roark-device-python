@@ -21,6 +21,7 @@ import asyncio
 import contextlib
 import dataclasses
 import enum
+import inspect
 import logging
 import random
 import threading
@@ -48,12 +49,17 @@ from roark_device.signaling import (
     join_device_session,
     mint_device_conversation,
 )
-from roark_device.tools import ToolRegistry
+from roark_device.tools import MAX_DEVICE_TOOLS, MAX_SESSION_TOOLS, ToolRegistry
 from roark_device.wakeword.base import WakeWordEngine
 
 logger = logging.getLogger(__name__)
 
 F = TypeVar("F", bound=Callable[..., Any])
+
+# RoarkDevice(context=...): the text, or a function giving it at each call.
+ContextSource = str | Callable[[], str | Awaitable[str | None] | None]
+# How long the context function may take before the call goes ahead without it.
+CONTEXT_TIMEOUT_SECS = 3.0
 
 
 class DeviceState(enum.StrEnum):
@@ -106,6 +112,8 @@ class RoarkDevice:
         on_call_started: Callable[[DeviceSession], Awaitable[None] | None] | None = None,
         on_call_ended: Callable[[CallResult], Awaitable[None] | None] | None = None,
         timezone: str | None = None,
+        session_tools: bool = False,
+        context: ContextSource | None = None,
     ) -> None:
         if not api_key:
             raise ConfigError("api_key is required")
@@ -131,8 +139,19 @@ class RoarkDevice:
         self.backoff = backoff or Backoff()
         self.on_event = on_event
         self.on_state = on_state
+        # Session tools: the device's tools go with each call's mint as full JSON Schemas, for
+        # an agent set to take its device tools from the device. Up to MAX_SESSION_TOOLS, with
+        # nothing to configure on the agent.
+        self.session_tools = session_tools
+        # Text for the agent's prompt with each call (a snapshot of the home, say): a string,
+        # or a function called at each call, so it is fresh. An async function runs on the
+        # event loop; a sync one in a worker thread. Either gets CONTEXT_TIMEOUT_SECS.
+        self.context = context
         # Built-ins (get_time, get_weather) answer only names no tool of the device's own has.
-        self.registry = ToolRegistry(defaults=builtin_tools())
+        self.registry = ToolRegistry(
+            defaults=builtin_tools(),
+            max_tools=MAX_SESSION_TOOLS if session_tools else MAX_DEVICE_TOOLS,
+        )
         self._connection_factory = connection_factory
         self._sleep = sleep
         self.state = DeviceState.STOPPED
@@ -161,7 +180,8 @@ class RoarkDevice:
 
         api_key, agent_id = config.require_credentials()
         if tools is None:
-            tools = load_all(config.tools, config)
+            limit = MAX_SESSION_TOOLS if kwargs.get("session_tools") else MAX_DEVICE_TOOLS
+            tools = load_all(config.tools, config, max_tools=limit)
         device = cls(
             api_key,
             agent_id,
@@ -196,16 +216,53 @@ class RoarkDevice:
 
     # --- one call -------------------------------------------------------------------------------
 
+    async def _context_text(self) -> str | None:
+        source = self.context
+        if source is None or isinstance(source, str):
+            return source
+
+        async def produce() -> object:
+            if inspect.iscoroutinefunction(source):
+                return await source()
+            # A sync function (a blocking HTTP call, say) must not stall the call's audio.
+            value = await asyncio.to_thread(source)
+            return await value if inspect.isawaitable(value) else value
+
+        try:
+            value = await asyncio.wait_for(produce(), CONTEXT_TIMEOUT_SECS)
+        except TimeoutError:
+            logger.warning(
+                "The context function took over %.0f s; the call goes without context",
+                CONTEXT_TIMEOUT_SECS,
+            )
+            return None
+        except Exception:
+            logger.exception("The context function failed; the call goes without context")
+            return None
+        if value is None or isinstance(value, str):
+            return value
+        logger.warning(
+            "The context function returned %s, not a string; the call goes without context",
+            type(value).__name__,
+        )
+        return None
+
     async def connect(self) -> DeviceSession:
         """Mint a device conversation and join it. One attempt; raises on failure."""
+        tools = self.registry.session_entries() if self.session_tools else None
+        context = await self._context_text()
         conversation = await mint_device_conversation(
             self.base_url,
             self.api_key,
             self.agent_id,
             timezone=detect_timezone(self.timezone),
             utc_offset_minutes=utc_offset_minutes(),
+            tools=tools,
+            context=context,
         )
         logger.info("Minted conversation %s", conversation.id)
+        # The mint already carries them; connect sends them only for a session opened ahead
+        # of the wake (not done here yet), where they would replace the mint's.
         session = await join_device_session(
             self.base_url, conversation.client_token, connection_factory=self._connection_factory
         )

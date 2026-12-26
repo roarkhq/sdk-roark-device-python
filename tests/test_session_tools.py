@@ -8,7 +8,15 @@ import pytest
 from handshake import AGENT, API_KEY, CLIENT_TOKEN, SESSION
 from test_client import make_device
 
-from roark_device import Tool, ToolRegistry, join_device_session, mint_device_conversation
+from roark_device import (
+    RoarkApiError,
+    RoarkDevice,
+    Tool,
+    ToolRegistry,
+    join_device_session,
+    mint_device_conversation,
+)
+from roark_device import client as client_module
 from roark_device.signaling import MAX_CONTEXT_BYTES, fit_context
 from roark_device.tools import MAX_DEVICE_TOOLS, MAX_SESSION_TOOLS, ToolDefinitionError
 
@@ -110,6 +118,13 @@ def test_context_is_cut_to_the_limit_on_a_character_boundary():
     assert cut == "é" * (MAX_CONTEXT_BYTES // 2)
 
 
+def test_a_cut_in_the_middle_of_a_character_drops_that_character():
+    text = "a" + "é" * MAX_CONTEXT_BYTES  # byte 8192 is the first half of an é
+    cut = fit_context(text)
+    assert cut == "a" + "é" * ((MAX_CONTEXT_BYTES - 1) // 2)
+    assert len(cut.encode("utf-8")) == MAX_CONTEXT_BYTES - 1
+
+
 # --- mint and connect ----------------------------------------------------------------------------
 
 
@@ -151,6 +166,60 @@ async def test_fields_refused_one_after_another_are_each_dropped(api):
     assert "context" not in bodies[1] and "timezone" in bodies[1]
     # The zone and the offset go together.
     assert bodies[2] == {"modality": "voice", "channel": "device"}
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"code": "validation_error", "message": "tools.0.parameters: Expected object"},
+        {"code": "validation_error", "message": "Invalid context"},
+        {"code": "validation_error", "message": "context: String must contain at most 8192"},
+        {
+            "code": "validation_error",
+            "message": "Invalid body",
+            "details": [{"path": ["tools", 0], "message": "Unrecognized key(s) in object: 'x'"}],
+        },
+        {
+            "code": "validation_error",
+            "message": "tools.0: Unrecognized key(s) in object: 'context'",
+        },
+        {
+            "code": "validation_error",
+            "message": "Invalid body",
+            # Inside a tool's schema: a key that happens to share a top-level field's name.
+            "details": [
+                {"path": ["tools", 0], "message": "Unrecognized key(s) in object: 'context'"}
+            ],
+        },
+    ],
+)
+async def test_a_400_about_a_field_value_is_a_real_refusal(api, body):
+    api.mint_responses = [(400, body)]
+    with pytest.raises(RoarkApiError):
+        await mint_device_conversation(api.base_url, API_KEY, AGENT, tools=TOOLS, context="x")
+    assert api.count("mint") == 1
+
+
+async def test_an_unknown_key_issue_without_a_path_is_dropped(api):
+    issue = {
+        "code": "unrecognized_keys",
+        "path": [],
+        "message": "Unrecognized key(s) in object: 'tools'",
+    }
+    api.mint_responses = [(400, {"message": "Invalid body", "details": [issue]}), (201, None)]
+    await mint_device_conversation(api.base_url, API_KEY, AGENT, tools=TOOLS, context="x")
+    second = [c.body for c in api.calls if c.step == "mint"][1]
+    assert "tools" not in second and second["context"] == "x"
+
+
+async def test_a_connect_refusing_everything_goes_with_no_body(api):
+    api.connect_refusals = [refusal("tools", "context")]
+    session = await join_device_session(
+        api.base_url, CLIENT_TOKEN, connection_factory=_factory(), tools=TOOLS, context="hi"
+    )
+    await session.end()
+    bodies = [c.body for c in api.calls if c.step == "connect"]
+    assert bodies == [{"tools": TOOLS, "context": "hi"}, None]
 
 
 async def test_a_refusal_of_something_else_is_not_retried(api):
@@ -232,6 +301,69 @@ async def test_a_failing_context_function_does_not_stop_the_call(api, caplog):
     await session.end()
     assert "context" not in api.first("mint").body
     assert any("context function failed" in r.getMessage() for r in caplog.records)
+
+
+async def test_a_sync_context_function_runs_off_the_event_loop(api):
+    import threading
+
+    loop_thread = threading.get_ident()
+    ran_on: list[int] = []
+
+    def snapshot() -> str:
+        ran_on.append(threading.get_ident())
+        return "sync"
+
+    device = make_device(api, context=snapshot)
+    session = await device.connect()
+    await session.end()
+    assert api.first("mint").body["context"] == "sync"
+    assert ran_on and ran_on[0] != loop_thread
+
+
+async def test_a_slow_context_function_is_given_up_on(api, monkeypatch, caplog):
+    import asyncio
+
+    monkeypatch.setattr(client_module, "CONTEXT_TIMEOUT_SECS", 0.05)
+
+    async def slow() -> str:
+        await asyncio.sleep(5)
+        return "late"
+
+    device = make_device(api, context=slow)
+    with caplog.at_level(logging.WARNING):
+        session = await device.connect()
+    await session.end()
+    assert "context" not in api.first("mint").body
+    assert any("took over" in r.getMessage() for r in caplog.records)
+
+
+async def test_a_context_function_returning_a_non_string_is_logged(api, caplog):
+    device = make_device(api, context=lambda: {"temp": 20})
+    with caplog.at_level(logging.WARNING):
+        session = await device.connect()
+    await session.end()
+    assert "context" not in api.first("mint").body
+    assert any("not a string" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.parametrize(
+    ("session_tools", "limit"), [(True, MAX_SESSION_TOOLS), (False, MAX_DEVICE_TOOLS)]
+)
+def test_from_config_loads_tools_up_to_the_session_limit(monkeypatch, session_tools, limit):
+    from roark_device import tool_loader
+    from roark_device.config import DeviceConfig
+
+    seen: list[int] = []
+
+    def fake_load_all(targets, config=None, *, max_tools=MAX_DEVICE_TOOLS):
+        seen.append(max_tools)
+        return ToolRegistry(max_tools=max_tools)
+
+    monkeypatch.setattr(tool_loader, "load_all", fake_load_all)
+    config = DeviceConfig(api_key=API_KEY, agent_id=AGENT, tools=["x.py"])
+    device = RoarkDevice.from_config(config, session_tools=session_tools)
+    assert seen == [limit]
+    assert device.registry.max_tools == limit
 
 
 # --- helpers -------------------------------------------------------------------------------------

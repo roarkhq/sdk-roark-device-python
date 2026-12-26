@@ -24,6 +24,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import re
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
@@ -130,12 +131,58 @@ class DeviceSession:
     conversation_id: str | None = None
 
 
-def _refuses_fields(error: RoarkApiError, fields: list[str]) -> bool:
-    """Whether a refusal is a 400 that names one of ``fields`` (an API that predates them)."""
+# A strict (Zod) API's error for a top-level key it does not know. A path before it ("tools.0:")
+# means a key inside a value, which is a real refusal.
+_UNRECOGNIZED_KEYS = re.compile(r"^\s*unrecognized keys?(?:\(s\))? in object:\s*(.+)$", re.I)
+# The same error as a detail: "<field>: unrecognized ...".
+_UNRECOGNIZED_DETAIL = re.compile(r"^\s*([A-Za-z_][\w]*)\s*:\s*unrecognized\b", re.I)
+
+
+def _error_texts(value: Any) -> list[str]:
+    """Every top-level message in an error body. A ``{path, message}`` issue with a path is
+    about a key inside a value (``tools.0``), never an unknown top-level key, so it is left out."""
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, list):
+        return [t for item in value for t in _error_texts(item)]
+    if isinstance(value, dict):
+        message = value.get("message")
+        if value.get("path"):
+            return []
+        texts: list[str] = []
+        if isinstance(message, str):
+            texts.append(message)
+        for key, item in value.items():
+            if key not in ("message", "path"):
+                texts.extend(_error_texts(item))
+        return texts
+    return []
+
+
+def _unrecognized_fields(error: RoarkApiError) -> set[str]:
+    """The top-level body keys a 400 says the API does not know (an API from before them).
+
+    Only unknown-key errors count: any other 400 that mentions a field (an invalid value,
+    say) is a real refusal, and the field is not dropped.
+    """
     if error.status != 400:
-        return False
-    text = f"{error.message} {error.body}".lower()
-    return any(f.lower() in text for f in fields)
+        return set()
+    names: set[str] = set()
+    for text in [error.message, *_error_texts(error.body)]:
+        listed = _UNRECOGNIZED_KEYS.match(text)
+        if listed:
+            names.update(re.findall(r"['\"`]?([A-Za-z_]\w*)['\"`]?", listed.group(1)))
+            continue
+        detail = _UNRECOGNIZED_DETAIL.match(text)
+        if detail:
+            names.add(detail.group(1))
+    return names
+
+
+def _refuses_fields(error: RoarkApiError, fields: list[str]) -> bool:
+    """Whether a refusal is a 400 saying the API does not know one of ``fields``."""
+    unknown = _unrecognized_fields(error)
+    return any(f in unknown for f in fields)
 
 
 def _headers(extra: dict[str, str] | None = None) -> dict[str, str]:
@@ -299,6 +346,9 @@ async def _post_dropping_unknown(
                 "them" if len(refused) > 1 else "it",
             )
             body = {k: v for k, v in body.items() if k not in refused}
+            if not body:
+                # Everything optional was refused: send the request as it was before them.
+                return await _request(client, "POST", url, step=step, ok=ok, headers=headers)
             optional = [f for f in optional if f not in refused]
 
 

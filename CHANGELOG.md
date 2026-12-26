@@ -34,9 +34,13 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Changed
 
+- `AgentEvent` now includes `OtherEvent`. Code that matches the union exhaustively
+  (a `match` or an `isinstance` chain with an `assert_never`) needs a case for it.
 - When the API refuses optional fields it does not know (the local time, `tools`,
   `context`), only those fields are dropped before the request is sent again, one
-  retry per field. The log line now reads "sending mint without them".
+  retry per field. Only a 400 saying the key is unrecognized counts; any other 400
+  that mentions a field (an invalid value, say) is a real refusal. The log line now
+  reads "sending mint without them".
 
 ## [0.3.0] - 2026-12-26
 

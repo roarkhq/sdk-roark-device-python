@@ -58,6 +58,8 @@ F = TypeVar("F", bound=Callable[..., Any])
 
 # RoarkDevice(context=...): the text, or a function giving it at each call.
 ContextSource = str | Callable[[], str | Awaitable[str | None] | None]
+# How long the context function may take before the call goes ahead without it.
+CONTEXT_TIMEOUT_SECS = 3.0
 
 
 class DeviceState(enum.StrEnum):
@@ -137,12 +139,13 @@ class RoarkDevice:
         self.backoff = backoff or Backoff()
         self.on_event = on_event
         self.on_state = on_state
-        # Session tools: the device's tools go with each call (mint and connect) as full JSON
-        # Schemas, for an agent set to take its device tools from the device. Up to
-        # MAX_SESSION_TOOLS, with nothing to configure on the agent.
+        # Session tools: the device's tools go with each call's mint as full JSON Schemas, for
+        # an agent set to take its device tools from the device. Up to MAX_SESSION_TOOLS, with
+        # nothing to configure on the agent.
         self.session_tools = session_tools
         # Text for the agent's prompt with each call (a snapshot of the home, say): a string,
-        # or a function (sync or async) called at each call, so it is fresh.
+        # or a function called at each call, so it is fresh. An async function runs on the
+        # event loop; a sync one in a worker thread. Either gets CONTEXT_TIMEOUT_SECS.
         self.context = context
         # Built-ins (get_time, get_weather) answer only names no tool of the device's own has.
         self.registry = ToolRegistry(
@@ -217,14 +220,32 @@ class RoarkDevice:
         source = self.context
         if source is None or isinstance(source, str):
             return source
+
+        async def produce() -> object:
+            if inspect.iscoroutinefunction(source):
+                return await source()
+            # A sync function (a blocking HTTP call, say) must not stall the call's audio.
+            value = await asyncio.to_thread(source)
+            return await value if inspect.isawaitable(value) else value
+
         try:
-            value = source()
-            if inspect.isawaitable(value):
-                value = await value
+            value = await asyncio.wait_for(produce(), CONTEXT_TIMEOUT_SECS)
+        except TimeoutError:
+            logger.warning(
+                "The context function took over %.0f s; the call goes without context",
+                CONTEXT_TIMEOUT_SECS,
+            )
+            return None
         except Exception:
             logger.exception("The context function failed; the call goes without context")
             return None
-        return value if isinstance(value, str) else None
+        if value is None or isinstance(value, str):
+            return value
+        logger.warning(
+            "The context function returned %s, not a string; the call goes without context",
+            type(value).__name__,
+        )
+        return None
 
     async def connect(self) -> DeviceSession:
         """Mint a device conversation and join it. One attempt; raises on failure."""

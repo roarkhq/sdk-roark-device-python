@@ -14,6 +14,9 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   (`RESERVED_TOOL_NAMES`, `handoff_to_...`) or no description is left out, with a
   warning. So is every tool past 64, or past 65,536 bytes of JSON
   (`MAX_SESSION_TOOLS_BYTES`).
+  A `Tool` built directly with a timeout outside 1 to 30 s is sent clamped (NaN or
+  infinite: the 10 s default), with a warning. A tool whose schema is not valid
+  JSON (NaN, Infinity, a set, a lone surrogate) is left out, with a warning.
 - `TurnStateEvent` (`turn_state` on the data channel): `user_speaking`,
   `bot_speaking`, `thinking` or `idle`, sent on each change, plus `interrupted` when
   the user cuts the agent off (cascade agents only), after which the device should

@@ -618,3 +618,25 @@ def test_a_tool_that_is_not_valid_json_is_left_out(caplog):
 
 def test_a_lone_surrogate_in_the_context_does_not_fail_the_call():
     assert fit_context("snapshot \ud800 end") == "snapshot ? end"
+
+
+@pytest.mark.parametrize("given", [float("nan"), float("inf"), float("-inf")])
+def test_a_timeout_that_is_not_a_number_gets_the_default(caplog, given):
+    from roark_device.tools import DEFAULT_TIMEOUT_SECS
+
+    tool = Tool("t", "A tool.", {"type": "object", "properties": {}}, _ok, given, False)
+    with caplog.at_level(logging.WARNING):
+        assert tool.session_entry()["timeoutMs"] == round(DEFAULT_TIMEOUT_SECS * 1000)
+    assert any("out of Roark's range" in r.getMessage() for r in caplog.records)
+
+
+def test_a_schema_with_a_value_json_cannot_hold_is_left_out(caplog):
+    registry = ToolRegistry(max_tools=MAX_SESSION_TOOLS)
+    odd = {"type": "object", "properties": {"x": {"enum": {"a", "b"}}}}  # a set
+    registry.include(Tool("set", "Set.", odd, _ok, 5.0, False))
+    registry.include(_named("good"))
+    with caplog.at_level(logging.WARNING):
+        assert [e["name"] for e in registry.session_entries()] == ["good"]
+    assert any(
+        "'set'" in r.getMessage() and "not valid JSON" in r.getMessage() for r in caplog.records
+    )

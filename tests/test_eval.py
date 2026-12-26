@@ -475,9 +475,16 @@ def test_check_needs_no_credentials_and_no_network(tmp_path, capsys):
 
 
 def test_an_expected_tool_that_is_not_loaded_is_a_config_error(tmp_path, capsys):
+    scenario_file(tmp_path, "lights", WEATHER.replace('name = "get_weather"', 'name = "turn_on"'))
+    assert main(["eval", "lights.toml", "--check"]) == EXIT_CONFIG
+    err = capsys.readouterr().err
+    assert "expects device tool 'turn_on', which is not loaded" in err
+    assert "loaded: get_time, get_weather" in err
+
+
+def test_a_built_in_tool_counts_as_loaded(tmp_path, capsys):
     scenario_file(tmp_path, "weather", WEATHER)
-    assert main(["eval", "weather.toml", "--check"]) == EXIT_CONFIG
-    assert "expects device tool 'get_weather', which is not loaded" in capsys.readouterr().err
+    assert main(["eval", "weather.toml", "--check"]) == 0
 
 
 def test_without_credentials_the_command_is_a_config_error(tmp_path, capsys):
@@ -732,3 +739,37 @@ def test_a_silent_turn_is_refused(tmp_path):
     (tmp_path / "t.toml").write_text('[[turns]]\naudio = "quiet.wav"\n')
     with pytest.raises(ConfigError, match="is silent"):
         prepare(load_scenario(tmp_path / "t.toml"), Speaker("off"))
+
+
+async def test_a_built_in_tool_runs_and_is_recorded_without_a_tools_module(api, tmp_path):
+    body = (
+        FAST
+        + """
+name = "The time"
+
+[[turns]]
+audio = "u1.wav"
+
+[[turns]]
+audio = "u2.wav"
+
+[[expect.tools]]
+name = "get_time"
+times = 1
+"""
+    )
+    path = scenario_file(tmp_path, "time", body)
+    plan = [
+        {
+            "heard": "What's the weather like in Valletta?",
+            "tool": ("get_time", {}),
+            "reply": "{result}",
+        },
+        {"heard": "Thanks, goodbye."},
+    ]
+    suite = await run_one(api, path, agent_with(plan), ToolRegistry())
+
+    assert suite.ok, to_text(suite)
+    [trip] = suite.scenarios[0].tool_calls
+    assert trip.name == "get_time" and trip.error is None
+    assert trip.result is not None and trip.result.startswith("It's ")

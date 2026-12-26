@@ -129,9 +129,15 @@ def test_cli_tools_defaults_to_the_config(tmp_path, capsys):
     assert json.loads(capsys.readouterr().out)[0]["name"] == "ping"
 
 
-def test_cli_tools_with_nothing_to_print(tmp_path, capsys):
-    assert main(["tools"]) == 1
-    assert "No device tools" in capsys.readouterr().err
+def test_cli_tools_with_no_tools_of_your_own_lists_the_built_ins(tmp_path, capsys):
+    assert main(["tools"]) == 0
+    out, err = capsys.readouterr()
+    assert json.loads(out) == []
+    assert "No device tools of your own" in err
+    assert (
+        "Built-in defaults, answered when your tools do not define them: get_time, get_weather"
+        in err
+    )
 
 
 def test_cli_run_with_a_broken_tools_module_is_a_config_error(tmp_path, monkeypatch, capsys):

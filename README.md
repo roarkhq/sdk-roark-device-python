@@ -194,6 +194,15 @@ During a call the agent sends `tool_call_request` on the data channel and the de
 
 [`examples/home_assistant`](examples/home_assistant) is a complete example: lights, switches, a thermostat and sensors over Home Assistant's REST API.
 
+### Built-in tools
+
+The device answers two tools on its own, so an agent made from Roark's Home assistant template works out of the box with no tools file:
+
+- `get_time`: the device's local time, for example "It's Friday, 6:09 PM (CET).".
+- `get_weather(location)`: the current weather for a city, from [Open-Meteo](https://open-meteo.com) (no API key; it gives up after 8 s).
+
+A built-in only answers when the agent calls a tool by that name and none of your `--tools` modules defines it. Define `get_time` or `get_weather` yourself and yours is used instead. A tool that is neither yours nor built in still gets an error result. `roark-device tools` lists the built-ins your tools leave in place (on stderr, apart from your own entries), and `roark-device tools --builtin` prints their entries to add to an agent that does not have them yet.
+
 ## Evals: scripted conversations
 
 `roark-device eval` runs scripted conversations against your agent from the device. Each scenario is a real device call: the same mint, WebRTC and data channel as `run`, and your device tools really run. So each scenario shows up in Roark as a normal call that your collectors and reports score, and locally it passes or fails on its own expectations. Only the microphone and the speaker are scripted, so it needs no audio hardware and runs in CI.

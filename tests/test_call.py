@@ -268,8 +268,8 @@ async def test_the_mic_track_paces_48k_frames():
     from roark_device.call import _mic_track_class
 
     track = _mic_track_class()()
-    track.push(tone(0.02))
-    track.push(tone(0.02))
+    for _ in range(6):  # one more than is read: the resampler starts a little short
+        track.push(tone(0.02))
     loop = asyncio.get_running_loop()
     start = loop.time()
     frames = [await track.recv() for _ in range(5)]
@@ -278,6 +278,55 @@ async def test_the_mic_track_paces_48k_frames():
     assert [f.pts for f in frames] == [0, 960, 1920, 2880, 3840]
     assert 0.06 <= elapsed < 0.2  # real time: 4 waits of 20 ms
     track.stop()
+
+
+async def test_the_mic_track_takes_bursts_without_gaps_or_drops():
+    # bedroom-2's ReSpeaker under PipeWire: about 6.4 frames of 20 ms every 128 ms. The old
+    # track (5 frames of room, silence the moment it ran dry) cut ~20% of the speech.
+    from roark_device.call import _mic_track_class
+
+    track = _mic_track_class()()
+    speech = tone(2.0)
+    frames = [speech[i * 320 : (i + 1) * 320] for i in range(100)]
+
+    async def mic() -> None:
+        sent = 0.0
+        while frames:
+            sent += 6.4
+            while frames and len(frames) > 100 - int(sent):
+                track.push(frames.pop(0))
+            await asyncio.sleep(0.128)
+
+    feeder = asyncio.create_task(mic())
+    out = [await track.recv() for _ in range(90)]
+    await feeder
+    track.stop()
+    pcm = [f.to_ndarray().reshape(-1) for f in out]
+    first = next(i for i, p in enumerate(pcm) if np.abs(p).max() > 0)
+    assert first <= 1
+    assert all(np.abs(p).max() > 0 for p in pcm[first + 1 :])  # no silent frame mid-speech
+    assert track.dropped == 0 and track.underruns == 0
+
+
+async def test_the_mic_track_sends_silence_on_time_once_the_microphone_stops():
+    from roark_device.call import MIC_LATE_SECS, _mic_track_class
+
+    track = _mic_track_class()()
+    for _ in range(4):
+        track.push(tone(0.02))
+    loop = asyncio.get_running_loop()
+    start = loop.time()
+    out = [await track.recv() for _ in range(13)]
+    elapsed = loop.time() - start
+    track.stop()
+    loud = [bool(np.abs(f.to_ndarray()).max()) for f in out]
+    # The microphone's 80 ms come out whole (less the resampler's start), then only silence.
+    n = loud.index(False)
+    assert n >= 3 and not any(loud[n:])
+    assert [f.pts for f in out] == [i * 960 for i in range(13)]
+    # One wait for late audio, then silence on the 20 ms clock (no burst to catch up).
+    assert MIC_LATE_SECS + 0.2 <= elapsed < MIC_LATE_SECS + 0.35
+    assert track.underruns == 1
 
 
 async def _stream_agent(h: Harness, speech: np.ndarray, *, lead_secs: float, secs: float) -> None:

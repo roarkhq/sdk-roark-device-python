@@ -142,7 +142,7 @@ def _mic_track_class() -> type:
             self._arrived.clear()
             try:
                 await asyncio.wait_for(self._arrived.wait(), MIC_LATE_SECS)
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 return False
             finally:
                 # Later frames keep 20 ms apart from now, not from the old schedule.

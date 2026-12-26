@@ -6,6 +6,8 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-26
+
 ### Added
 
 - `roark-device run --session-tools` and `roark-device eval --session-tools`, or

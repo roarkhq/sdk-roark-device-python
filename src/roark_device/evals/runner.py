@@ -461,6 +461,7 @@ async def run_scenario(
         **device_kwargs,
     )
     convo.registry.extend(tools)
+    convo.registry.defaults = device.registry.defaults
     device.registry = convo.registry
     convo.device = device
     script = asyncio.create_task(convo.run(), name="roark-eval-script")

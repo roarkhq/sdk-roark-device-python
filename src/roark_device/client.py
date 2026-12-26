@@ -28,6 +28,7 @@ from typing import Any, TypeVar
 
 from roark_device.audio import earcon
 from roark_device.audio.base import AudioIO
+from roark_device.builtin_tools import builtin_tools
 from roark_device.call import Call, CallResult, EndReason, EventCallback
 from roark_device.config import DEFAULT_STOP_PHRASES, DeviceConfig
 from roark_device.errors import (
@@ -125,7 +126,8 @@ class RoarkDevice:
         self.backoff = backoff or Backoff()
         self.on_event = on_event
         self.on_state = on_state
-        self.registry = ToolRegistry()
+        # Built-ins (get_time, get_weather) answer only names no tool of the device's own has.
+        self.registry = ToolRegistry(defaults=builtin_tools())
         self._connection_factory = connection_factory
         self._sleep = sleep
         self.state = DeviceState.STOPPED

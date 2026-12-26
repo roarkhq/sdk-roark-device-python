@@ -91,6 +91,7 @@ def _quiet_logs(verbose: bool) -> None:
 
 
 def run(args: argparse.Namespace, config: DeviceConfig) -> int:
+    from roark_device.builtin_tools import builtin_tools
     from roark_device.cli import build_wake_word, check_wake_word
     from roark_device.evals import prepare, run_suite, wake_word_heard
     from roark_device.evals.report import to_json, to_junit, to_text
@@ -101,10 +102,11 @@ def run(args: argparse.Namespace, config: DeviceConfig) -> int:
     _quiet_logs(args.verbose)
     scenarios = load_scenarios(args.scenarios, only=args.only)
     tools = load_all(config.tools, config)
+    tools.defaults = builtin_tools()  # a device answers the built-ins its tools leave out
     for scenario in scenarios:
         for expected in scenario.expect.tools:
-            if expected.name not in tools and expected.times != 0:
-                loaded = ", ".join(t.name for t in tools.tools) or "none"
+            if tools.resolve(expected.name) is None and expected.times != 0:
+                loaded = ", ".join(t.name for t in [*tools.tools, *tools.default_tools]) or "none"
                 raise ConfigError(
                     f"{scenario.path}: expects device tool {expected.name!r}, which is not "
                     f"loaded (loaded: {loaded}; add it with --tools or tools = [...])"

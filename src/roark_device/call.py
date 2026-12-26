@@ -184,7 +184,7 @@ class Call:
     ) -> None:
         self.session = session
         self.audio = audio
-        self.tools = tools or ToolRegistry()
+        self.tools = tools if tools is not None else ToolRegistry()
         self.on_event = on_event
         self.half_duplex = half_duplex
         self.silence_timeout_secs = silence_timeout_secs

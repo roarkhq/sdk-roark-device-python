@@ -6,6 +6,23 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Added
+
+- Built-in device tools: `get_time` (the device's local time) and `get_weather`
+  (current weather from Open-Meteo, no API key, 8 s timeout). The device answers
+  them when the agent calls one and no `--tools` module defines it, so an agent
+  made from Roark's Home assistant template works with no tools file. Your own
+  tool with the same name always wins, and a tool that is neither yours nor
+  built in is still an error. A built-in logs `Built-in device tool get_time
+  answered after N ms`. `roark-device tools` lists the built-ins in effect on
+  stderr, separate from your own entries on stdout; `roark-device tools --builtin`
+  prints their entries. `roark-device eval` counts built-ins as loaded.
+
+### Changed
+
+- `roark-device tools` with no tools of your own now prints `[]`, lists the
+  built-ins on stderr and exits 0; before, it said "No device tools" and exited 1.
+
 ## [0.2.0] - 2026-12-25
 
 ### Added

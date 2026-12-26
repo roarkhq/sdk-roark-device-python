@@ -124,10 +124,15 @@ class Tool:
 
 
 class ToolRegistry:
-    """The tools a device offers. ``RoarkDevice.tool`` registers into one of these."""
+    """The tools a device offers. ``RoarkDevice.tool`` registers into one of these.
 
-    def __init__(self) -> None:
+    ``defaults`` (a device's built-in tools) answers a call for a name this registry
+    does not have; a tool registered here always wins over a default of the same name.
+    """
+
+    def __init__(self, *, defaults: ToolRegistry | None = None) -> None:
         self._tools: dict[str, Tool] = {}
+        self.defaults = defaults
 
     def __contains__(self, name: object) -> bool:
         return name in self._tools
@@ -141,6 +146,26 @@ class ToolRegistry:
     @property
     def tools(self) -> list[Tool]:
         return list(self._tools.values())
+
+    def resolve(self, name: str) -> Tool | None:
+        """The tool that answers a call for ``name``: this registry's own, else a default."""
+        tool = self._tools.get(name)
+        if tool is None and self.defaults is not None:
+            tool = self.defaults.resolve(name)
+        return tool
+
+    def is_default(self, name: str) -> bool:
+        """Whether a call for ``name`` is answered by a default rather than an own tool."""
+        return (
+            name not in self._tools and self.defaults is not None and self.resolve(name) is not None
+        )
+
+    @property
+    def default_tools(self) -> list[Tool]:
+        """The defaults that still answer: those no own tool overrides."""
+        if self.defaults is None:
+            return []
+        return [t for t in self.defaults.tools if t.name not in self._tools]
 
     @overload
     def tool(self, function: F, /) -> F: ...
@@ -242,9 +267,9 @@ class ToolRegistry:
         """Run one ``tool_call_request`` and return its ``tool_call_result``. Never raises."""
         call_id = request.get("id")
         name = request.get("name")
-        tool = self._tools.get(name) if isinstance(name, str) else None
+        tool = self.resolve(name) if isinstance(name, str) else None
         if tool is None:
-            known = ", ".join(self._tools) or "none"
+            known = ", ".join([*self._tools, *(t.name for t in self.default_tools)]) or "none"
             return _error(call_id, f"This device has no tool named {name!r} (it has: {known}).")
         arguments = request.get("arguments")
         if arguments is None:
@@ -349,7 +374,7 @@ class ToolCallListener:
         if not self.handles(message):
             return False
         name = message.get("name")
-        tool = self._registry.get(name) if isinstance(name, str) else None
+        tool = self._registry.resolve(name) if isinstance(name, str) else None
         logger.info("Agent called device tool %s (call %s)", name, message.get("id"))
         task = asyncio.create_task(self._answer(message))
         self._running[task] = bool(tool and tool.changes_data)
@@ -362,9 +387,16 @@ class ToolCallListener:
         took_ms = round((time.monotonic() - started) * 1000)
         if self._closed:
             return
+        name = request.get("name")
+        kind = (
+            "Built-in device tool"
+            if isinstance(name, str) and self._registry.is_default(name)
+            else "Device tool"
+        )
         if "error" in reply:
             logger.info(
-                "Device tool %s answered an error after %d ms (call %s): %s",
+                "%s %s answered an error after %d ms (call %s): %s",
+                kind,
                 request.get("name"),
                 took_ms,
                 request.get("id"),
@@ -372,7 +404,8 @@ class ToolCallListener:
             )
         else:
             logger.info(
-                "Device tool %s answered after %d ms (call %s)",
+                "%s %s answered after %d ms (call %s)",
+                kind,
                 request.get("name"),
                 took_ms,
                 request.get("id"),

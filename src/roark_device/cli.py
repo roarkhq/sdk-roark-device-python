@@ -6,6 +6,7 @@ roark-device test-mic                      levels, a 3 s record and playback
 roark-device devices                       the audio devices PortAudio sees
 roark-device download-models               fetch the wake-word models ahead of time
 roark-device tools myapp.tools:device      print registered tools as JSON schemas
+roark-device tools --builtin               the built-in tools' entries (get_time, get_weather)
 roark-device eval evals/                   scripted conversations, pass or fail per scenario
 """
 
@@ -187,6 +188,9 @@ async def _run(config: DeviceConfig, *, keyboard: bool, once: bool) -> int:
     if device.registry.tools:
         names = ", ".join(t.name for t in device.registry.tools)
         print(f"Device tools: {names}", file=sys.stderr)
+    if device.registry.default_tools:
+        names = ", ".join(t.name for t in device.registry.default_tools)
+        print(f"Built-in device tools: {names}", file=sys.stderr)
     if engine.name != "push-to-talk":
         print(f"Listening for “{engine.name.replace('_', ' ')}”. Ctrl+C to quit.", file=sys.stderr)
     return await run_device(device, once=once)
@@ -242,16 +246,37 @@ async def _test_mic(config: DeviceConfig, seconds: float, *, wake: bool) -> int:
     return 0
 
 
-def _tools(targets: list[str], config: DeviceConfig) -> int:
+def _tools(targets: list[str], config: DeviceConfig, *, builtin: bool = False) -> int:
+    from roark_device.builtin_tools import builtin_tools
     from roark_device.tool_loader import load_all
 
+    if builtin:
+        print(json.dumps(builtin_tools().schemas(), indent=2))
+        return 0
     if "." not in sys.path:
         sys.path.insert(0, ".")
     registry = load_all(targets or config.tools, config)
-    if not registry.tools:
-        print("No device tools: pass a module or set tools in roark-device.toml", file=sys.stderr)
-        return 1
+    registry.defaults = builtin_tools()
+    # stdout stays the user's own entries, so it can be pasted or piped as JSON.
     print(json.dumps(registry.schemas(), indent=2))
+    if not registry.tools:
+        print(
+            "No device tools of your own (pass a module or set tools in roark-device.toml).",
+            file=sys.stderr,
+        )
+    defaults = registry.default_tools
+    if defaults:
+        names = ", ".join(t.name for t in defaults)
+        print(
+            f"Built-in defaults, answered when your tools do not define them: {names} "
+            "(entries: roark-device tools --builtin)",
+            file=sys.stderr,
+        )
+    overridden = [
+        t.name for t in registry.tools if registry.defaults and t.name in registry.defaults
+    ]
+    if overridden:
+        print(f"Your tools override the built-in {', '.join(overridden)}", file=sys.stderr)
     return 0
 
 
@@ -317,6 +342,11 @@ def _parser() -> argparse.ArgumentParser:
         help="a .py path or module[:attribute] (default: tools in roark-device.toml)",
     )
     tools.add_argument("--config", help="path to roark-device.toml")
+    tools.add_argument(
+        "--builtin",
+        action="store_true",
+        help="print the built-in tools' entries (get_time, get_weather) instead",
+    )
 
     from roark_device.evals.command import add_parser as add_eval
 
@@ -340,7 +370,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(path)
             return 0
         if args.command == "tools":
-            return _tools(args.targets, load_config(args.config))
+            return _tools(args.targets, load_config(args.config), builtin=args.builtin)
 
         overrides: dict[str, Any] = {
             "input_device": args.input_device,

@@ -7,6 +7,7 @@ exercised end to end; nothing leaves the machine.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -30,6 +31,7 @@ class Call:
     step: str
     headers: dict[str, str]
     body: Any
+    query: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -54,6 +56,8 @@ class FakeRoarkApi:
     connect_refusals: list[tuple[int, Any]] = field(default_factory=list)
     offer_after_polls: int = 1
     never_offer: bool = False
+    # Hold a poll with no offer for its waitMs, as an API with the long-poll does.
+    hold_polls: bool = False
     status_before_offer: str = "SIGNALING"
     status_after_answer: str = "CONNECTED"
     polls: int = 0
@@ -78,7 +82,7 @@ class FakeRoarkApi:
 
     async def _record(self, step: str, request: web.Request) -> Any:
         body = await request.json() if request.can_read_body else None
-        self.calls.append(Call(step, dict(request.headers), body))
+        self.calls.append(Call(step, dict(request.headers), body, dict(request.query)))
         return body
 
     async def mint(self, request: web.Request) -> web.Response:
@@ -159,6 +163,12 @@ class FakeRoarkApi:
         if self.answered.is_set():
             return web.json_response({"data": {"status": self.status_after_answer, "offer": None}})
         if self.never_offer or self.polls <= self.offer_after_polls:
+            if self.hold_polls and "waitMs" in request.query:
+                # Held until its wait is up, or the session ends.
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(
+                        self.released.wait(), min(int(request.query["waitMs"]), 10_000) / 1000
+                    )
             return web.json_response({"data": {"status": self.status_before_offer, "offer": None}})
         offer = self.offer or {"type": "offer", "sdp": OFFER_SDP}
         return web.json_response({"data": {"status": "SIGNALING", "offer": offer}})

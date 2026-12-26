@@ -6,8 +6,6 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
-## [0.4.0] - 2026-12-26
-
 ### Added
 
 - What is said from the wake word until the call connects is no longer dropped: it
@@ -20,6 +18,24 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   `preroll_secs` is a `ConfigError`. Until the pre-roll has gone out, only a bound
   sized from it drops audio (the oldest first); a consumer that cannot keep up with
   the catch-up gets the usual cap after twice the owed frames.
+
+### Changed
+
+- Starting a call is a little faster. The mint and the session share one HTTP client,
+  so each call opens two TLS connections rather than three; the second is needed
+  because /connect is held open while the offer is polled (`join_device_session(http=...)`,
+  which the session closes when it ends). The agent's offer is polled every 50 ms
+  rather than every 250 ms (`OFFER_POLL_SECS`), because from a home connection each
+  poll is already a 0.2 to 0.5 s round trip. The offer poll asks for a long-poll
+  (`waitMs`, `OFFER_LONG_POLL_MS`): an API that has it holds the poll until the offer
+  is stored, and one without it answers at once as before. A refused /connect ends
+  the wait at once, even while a poll is held, and no poll asks to be held past the
+  offer deadline.
+
+## [0.4.0] - 2026-12-26
+
+### Added
+
 - `roark-device run --session-tools` and `roark-device eval --session-tools`, or
   `session_tools = true` in roark-device.toml (`DeviceConfig.session_tools`), send the
   `--tools` as session tools, with up to 64 loaded; `RoarkDevice.from_config` follows

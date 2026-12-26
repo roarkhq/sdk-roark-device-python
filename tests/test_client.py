@@ -420,3 +420,46 @@ def test_preroll_secs_must_be_a_real_length(secs):
 
     with pytest.raises(ConfigError):
         RoarkDevice(api_key=API_KEY, agent_id=AGENT, preroll_secs=secs)
+
+
+@pytest.fixture
+def http_clients(monkeypatch):
+    """Every Roark API client the device makes, in order."""
+    import roark_device.client as client_mod
+    import roark_device.signaling as signaling
+
+    made = []
+    real = signaling.new_http_client
+
+    def counting():
+        made.append(real())
+        return made[-1]
+
+    monkeypatch.setattr(signaling, "new_http_client", counting)
+    monkeypatch.setattr(client_mod, "new_http_client", counting)
+    return made
+
+
+async def test_the_mint_and_the_session_share_one_http_client(api, http_clients):
+    device = make_device(api)
+    await asyncio.wait_for(device.talk(), 5)
+    assert len(http_clients) == 1  # one TLS handshake per call, not one for each
+    assert http_clients[0].closed  # the session closed it when it ended
+
+
+async def test_a_failed_mint_closes_the_http_client(api, http_clients):
+    device = make_device(api, connect_attempts=1)
+    api.mint_responses = [(503, {"code": "service_unavailable", "message": "down"})]
+    with pytest.raises(RoarkApiError):
+        await asyncio.wait_for(device.talk(), 5)
+    assert http_clients and all(c.closed for c in http_clients)
+
+
+async def test_the_offer_poll_asks_for_a_long_poll(api):
+    device = make_device(api)
+    await asyncio.wait_for(device.talk(), 5)
+    polls = [c for c in api.calls if c.step == "poll"]
+    offer_polls = [c for c in polls if c.query.get("waitMs") == "8000"]
+    assert offer_polls and polls[0].query == {"waitMs": "8000"}
+    # Without the parameter (an API from before it) the loop still found the offer.
+    assert api.count("answer") == 1

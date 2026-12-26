@@ -52,6 +52,8 @@ from roark_device.links import app_url_for, conversation_url
 from roark_device.local_time import detect_timezone, utc_offset_minutes
 from roark_device.signaling import (
     DEFAULT_BASE_URL,
+    RELAY_TLS,
+    RELAY_UDP,
     ConnectionFactory,
     DeviceSession,
     OpenedSession,
@@ -60,6 +62,7 @@ from roark_device.signaling import (
     new_http_client,
     open_device_session,
     session_clock,
+    set_ice_gather_timeout,
     start_device_session,
 )
 from roark_device.tools import MAX_DEVICE_TOOLS, MAX_SESSION_TOOLS, ToolRegistry
@@ -181,6 +184,9 @@ class RoarkDevice:
         # the wake word goes straight to starting it: about a second sooner from a home
         # connection. It holds one of the project's device slots while it waits.
         self.warm_session = warm_session
+        # Which relay the default answerer puts first: UDP, or TLS once a call has failed to
+        # connect without any relay candidate (a network that blocks UDP).
+        self.relay = RELAY_UDP
         self._warm: OpenedSession | None = None
         self._warm_task: asyncio.Task[None] | None = None
         # Opens and ends still running in the background (awaited at exit).
@@ -188,7 +194,9 @@ class RoarkDevice:
         # The warm session's clock and sleep, for tests.
         self._clock: Callable[[], float] = session_clock
         self._warm_sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
-        if warm_session and self.warm_max_age_secs() < WARM_SESSION_MIN_AGE_SECS:
+        if warm_session and (
+            not math.isfinite(max_call_secs) or self.warm_max_age_secs() < WARM_SESSION_MIN_AGE_SECS
+        ):
             most = SESSION_TOKEN_SECS - WARM_SESSION_CALL_MARGIN_SECS - WARM_SESSION_MIN_AGE_SECS
             raise ConfigError(
                 f"warm_session needs max_call_secs under {most:.0f} s (a call must end inside "
@@ -240,6 +248,8 @@ class RoarkDevice:
         api_key, agent_id = config.require_credentials()
         kwargs.setdefault("session_tools", config.session_tools)
         kwargs.setdefault("warm_session", config.warm_session)
+        if config.ice_gather_timeout_secs is not None:
+            set_ice_gather_timeout(config.ice_gather_timeout_secs)
         if config.context is not None:
             kwargs.setdefault("context", config.context)
         if tools is None:
@@ -330,6 +340,7 @@ class RoarkDevice:
                     tools=tools,
                     context=warm_context,
                     offer_wait_secs=WARM_OFFER_WAIT_SECS,
+                    relay=self.relay,
                 )
             except (RoarkApiError, SessionJoinError) as e:
                 logger.warning(
@@ -369,6 +380,7 @@ class RoarkDevice:
             conversation.client_token,
             connection_factory=self._connection_factory,
             http=http,
+            relay=self.relay,
         )
         session.conversation_id = conversation.id or session.session_id
         return session
@@ -596,6 +608,17 @@ class RoarkDevice:
             conversation_id=session.conversation_id,
             url=self.conversation_url(session.conversation_id),
         )
+        if (
+            result.reason == EndReason.CONNECT_TIMEOUT
+            and session.relayed is False
+            and self.relay == RELAY_UDP
+        ):
+            # No relay candidate, and no direct path either: most likely UDP is blocked here.
+            self.relay = RELAY_TLS
+            logger.warning(
+                "The call could not connect, and its answer had no relay candidate: later "
+                "calls use the TLS relay (UDP looks blocked on this network)"
+            )
         logger.info(
             "Call %s ended: %s after %.0fs",
             result.conversation_id,

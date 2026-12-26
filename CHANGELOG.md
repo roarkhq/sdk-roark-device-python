@@ -47,6 +47,26 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   the wait at once, even while a poll is held, and no poll asks to be held past the
   offer deadline.
 
+### Fixed
+
+- A relay (TURN) server that does not answer no longer holds the call start 5 s. The
+  device sends its answer only once it has gathered its ICE candidates, and aioice
+  waited up to 5 s for the STUN and TURN servers; Roark's prod logs showed two call
+  starts on a home connection held 5.7 s this way. The default answerer now waits at
+  most 1 s for a UDP relay and 3 s for TCP or TLS (`ice_gather_timeout()`), read at
+  each gather. `ice_gather_timeout_secs` in roark-device.toml,
+  `ROARK_ICE_GATHER_TIMEOUT_SECS` (empty is unset; a bad value is a `ConfigError` at
+  the gather, not at import) or `roark_device.set_ice_gather_timeout()` override it
+  for the process, and `none` keeps aioice's 5 s. The cap is fail-safe: an aioice
+  without the method or its `timeout` parameter is left alone, with one warning.
+- The relay is chosen rather than taken in the TURN provider's order, since aiortc
+  uses only the first relay URL: UDP first (`order_ice_servers`,
+  `start_device_session(relay=...)`). After a call that could not connect and whose
+  answer had no relay candidate, `RoarkDevice` puts the TLS relay first for later
+  calls (`RoarkDevice.relay`), so a network that blocks UDP works from the next wake.
+  An answer without a relay candidate is logged (`DeviceSession.relayed`).
+- `warm_session` with a non-finite `max_call_secs` (NaN) is a `ConfigError`.
+
 ## [0.4.0] - 2026-12-26
 
 ### Added

@@ -135,13 +135,23 @@ The unit runs as `pi`. Edit `User=` and the `ExecStart` path if yours differs. F
 - **Its hour.** The session token lasts an hour from the open request. Past that, Roark refuses the call's status polls and its final `/end`, even mid-call. So a warm session is used only while a call of `max_call_secs` would still end inside that hour, with 80 s to spare: `min(50 min, 3600 - max_call_secs - 80)`. At the default 600 s that's 48 min 40 s. A `max_call_secs` that leaves less than a minute is a `ConfigError`.
 - **Suspend.** The age is counted on a clock that runs through a suspend (`CLOCK_BOOTTIME` on Linux). Elsewhere a suspend can make it look younger than it is. A session Roark has expired is refused at the connect and replaced by a fresh one.
 - **Replacement.** The next session is opened 15 s before the current one's limit, and the old one is ended once the new one is open. So for a second or so about every 48 minutes the device holds two slots. That's deliberate, so the device is never left without one.
-- **Exit and crashes.** At exit the session is ended, including one still being opened. A device that crashes ends nothing, and its slot frees when the session token expires, up to an hour later.
+- **Exit and crashes.** At exit the session is ended, including one still being opened. The device waits up to 10 s for that. An open that takes longer still holds its slot until the session token expires. A device that crashes ends nothing, and its slot frees when the session token expires, up to an hour later.
+- **A refused replacement.** If the project's slots are full when the replacement opens, Roark refuses it and the device tries again every minute. The current session is ended once it would pass its limit before the next try. Until a replacement opens, wakes start cold.
 
 **Device slots.** A warm session holds one of the project's device-session slots the whole time it waits. Roark allows 3 by default, counted per project and per API key.
 
 - Three warm devices on one key take all three, so every other device call on that key is refused with `429 quota_exceeded`. That includes `roark-device eval`, `talk()` and those devices' own cold starts.
 - A fourth warm device keeps retrying its open every minute, and its wake is refused too.
 - Turn warm sessions on for at most two devices per key, give each device its own key, or ask Roark for more slots.
+
+
+**Relay servers.** The device answers the agent's offer once it has gathered its network candidates, including a relay (TURN) allocation. aiortc uses only the first relay URL it can, and Roark passes on its TURN provider's list as it comes, so the device picks the relay itself.
+
+- **UDP first.** By default the UDP relay goes first, and the device waits at most 1 s for it (aioice alone waits 5 s). A healthy UDP relay answers in about 0.1 s.
+- **TLS after a failed call.** If a call can't connect and its answer had no relay candidate, UDP is most likely blocked. From then on the device puts the TLS relay (`turns:`, port 443 first) ahead and waits up to 3 s, since TCP and TLS take 4 or 5 round trips.
+- **Left out.** A relay slower than its limit is left out, and a warning says so.
+- **Changing the limit.** On a network that can only reach the agent through a slow relay, set `ice_gather_timeout_secs` in roark-device.toml, or `ROARK_ICE_GATHER_TIMEOUT_SECS` (seconds, or `none` for aioice's 5 s; empty means the defaults), or call `roark_device.set_ice_gather_timeout()`. Each one covers every transport and the whole process.
+- **Fail-safe.** The limit is applied by wrapping one aioice method. An aioice without that method, or without its `timeout` parameter, is left alone with one warning, so calls still work, at aioice's 5 s.
 
 ## Use it from Python
 

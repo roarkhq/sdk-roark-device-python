@@ -253,7 +253,14 @@ MAX_CONTEXT_BYTES = 8192
 
 
 def fit_context(text: str) -> str:
-    """``text`` cut to ``MAX_CONTEXT_BYTES`` of UTF-8, on a character boundary."""
+    """``text`` trimmed, then cut to ``MAX_CONTEXT_BYTES`` of UTF-8 on a character boundary
+    (as Roark measures it: it trims first).
+
+    Whitespace only gives "": at connect that clears the context sent at mint, as an
+    empty string does (Roark trims too, so the two mean the same there).
+    """
+    # A lone surrogate is no UTF-8: it becomes "?" rather than failing the call.
+    text = text.strip().encode("utf-8", errors="replace").decode("utf-8")
     data = text.encode("utf-8")
     if len(data) <= MAX_CONTEXT_BYTES:
         return text

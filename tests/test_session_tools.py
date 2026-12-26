@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 
 import pytest
@@ -18,7 +19,14 @@ from roark_device import (
 )
 from roark_device import client as client_module
 from roark_device.signaling import MAX_CONTEXT_BYTES, fit_context
-from roark_device.tools import MAX_DEVICE_TOOLS, MAX_SESSION_TOOLS, ToolDefinitionError
+from roark_device.tools import (
+    MAX_DESCRIPTION_CHARS,
+    MAX_DEVICE_TOOLS,
+    MAX_SESSION_TOOLS,
+    MAX_SESSION_TOOLS_BYTES,
+    RESERVED_TOOL_NAMES,
+    ToolDefinitionError,
+)
 
 TOOLS = [
     {
@@ -116,6 +124,12 @@ def test_context_is_cut_to_the_limit_on_a_character_boundary():
     cut = fit_context(text)
     assert len(cut.encode("utf-8")) <= MAX_CONTEXT_BYTES
     assert cut == "é" * (MAX_CONTEXT_BYTES // 2)
+
+
+def test_context_is_trimmed_before_it_is_measured():
+    assert fit_context("  \n hello \n ") == "hello"
+    text = " " * 100 + "x" * MAX_CONTEXT_BYTES + "\n"
+    assert fit_context(text) == "x" * MAX_CONTEXT_BYTES  # the padding never costs content
 
 
 def test_a_cut_in_the_middle_of_a_character_drops_that_character():
@@ -428,6 +442,10 @@ async def _ok(**_: object) -> str:
     return "ok"
 
 
+async def _no_args() -> str:
+    return "ok"
+
+
 def _tool(i: int) -> Tool:
     return Tool(f"t{i}", "A tool.", {"type": "object", "properties": {}}, _ok, 5.0, False)
 
@@ -436,3 +454,167 @@ def _factory():
     from test_client import ScriptedConnection
 
     return lambda ice: ScriptedConnection(ice)
+
+
+# --- Roark's limits on session tools -------------------------------------------------------------
+
+
+def _named(name: str, description: str = "A tool.") -> Tool:
+    return Tool(name, description, {"type": "object", "properties": {}}, _ok, 5.0, False)
+
+
+def test_a_long_description_is_cut_to_the_limit_with_a_warning(caplog):
+    tool = _named("long", "x" * 2000)
+    with caplog.at_level(logging.WARNING):
+        entry = tool.session_entry()
+    assert entry["description"] == "x" * MAX_DESCRIPTION_CHARS
+    assert any("is cut off" in r.getMessage() for r in caplog.records)
+
+
+def test_the_description_limit_counts_as_roark_does():
+    # An emoji is one Python character but two of JavaScript's (UTF-16) units.
+    text = "😀" * MAX_DESCRIPTION_CHARS
+    cut = _named("emoji", text).session_entry()["description"]
+    assert cut == "😀" * (MAX_DESCRIPTION_CHARS // 2)
+    assert len(cut.encode("utf-16-le")) // 2 == MAX_DESCRIPTION_CHARS
+    odd = "a" + "😀" * MAX_DESCRIPTION_CHARS  # the last emoji would straddle the limit
+    assert _named("odd", odd).session_entry()["description"] == "a" + "😀" * (
+        (MAX_DESCRIPTION_CHARS - 1) // 2
+    )
+
+
+def test_a_description_at_the_limit_is_kept_whole(caplog):
+    with caplog.at_level(logging.WARNING):
+        entry = _named("exact", "y" * MAX_DESCRIPTION_CHARS).session_entry()
+    assert entry["description"] == "y" * MAX_DESCRIPTION_CHARS
+    assert not caplog.records
+
+
+@pytest.mark.parametrize(
+    ("name", "why"),
+    [
+        ("end_call", "keeps that name"),
+        ("search_knowledge", "keeps that name"),
+        ("handoff_to_sales", "keeps that name"),
+        ("bad name", "letters, digits"),
+        ("x" * 65, "letters, digits"),
+    ],
+)
+def test_an_entry_roark_would_refuse_is_left_out(caplog, name, why):
+    registry = ToolRegistry(max_tools=MAX_SESSION_TOOLS)
+    registry.include(_named("good"))
+    registry.include(_named(name))
+    with caplog.at_level(logging.WARNING):
+        names = [e["name"] for e in registry.session_entries()]
+    assert names == ["good"]
+    assert any(name in r.getMessage() and why in r.getMessage() for r in caplog.records)
+
+
+def test_a_tool_without_a_description_is_left_out(caplog):
+    registry = ToolRegistry(max_tools=MAX_SESSION_TOOLS)
+    registry.include(_named("blank", "   "))
+    with caplog.at_level(logging.WARNING):
+        assert registry.session_entries() == []
+    assert any("no description" in r.getMessage() for r in caplog.records)
+
+
+def _compact(value) -> int:
+    return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+
+def test_the_tools_stay_within_the_byte_limit(caplog):
+    registry = ToolRegistry(max_tools=MAX_SESSION_TOOLS)
+    big = {"type": "object", "properties": {"p": {"type": "string", "description": "z" * 20000}}}
+    for i in range(4):
+        registry.include(Tool(f"big{i}", "Big.", big, _ok, 5.0, False))
+    registry.include(_named("small"))
+    with caplog.at_level(logging.WARNING):
+        entries = registry.session_entries()
+    names = [e["name"] for e in entries]
+    assert names == ["big0", "big1", "big2", "small"]  # big3 would pass the limit; small still fits
+    assert _compact(entries) <= MAX_SESSION_TOOLS_BYTES
+    assert any("big3" in r.getMessage() and "bytes" in r.getMessage() for r in caplog.records)
+
+
+def _padded(name: str, pad: int) -> Tool:
+    # Padding in a parameter's description: the tool's own description would be cut at 1024.
+    schema = {"type": "object", "properties": {"p": {"type": "string", "description": "c" * pad}}}
+    return Tool(name, "B", schema, _ok, 5.0, False)
+
+
+def test_the_byte_count_is_javascripts_exactly():
+    empty = _compact([_named("a").session_entry(), _padded("b", 0).session_entry()])
+    pad = MAX_SESSION_TOOLS_BYTES - empty
+    fits = ToolRegistry(max_tools=MAX_SESSION_TOOLS)
+    fits.include(_named("a"))
+    fits.include(_padded("b", pad))
+    sent = fits.session_entries()
+    assert [e["name"] for e in sent] == ["a", "b"]
+    assert _compact(sent) == MAX_SESSION_TOOLS_BYTES  # exactly at the limit: kept
+    over = ToolRegistry(max_tools=MAX_SESSION_TOOLS)
+    over.include(_named("a"))
+    over.include(_padded("b", pad + 1))
+    assert [e["name"] for e in over.session_entries()] == ["a"]  # one byte over: left out
+
+
+def test_the_reserved_names():
+    assert {
+        "end_call",
+        "silence",
+        "dtmf",
+        "verbatim",
+        "hold",
+        "check_texts",
+        "end_chat",
+        "stay_silent",
+        "transition_node",
+        "search_knowledge",
+    } == RESERVED_TOOL_NAMES
+
+
+@pytest.mark.parametrize("name", ["lamp\n", "\nlamp", "lamp\r"])
+def test_a_name_with_a_line_break_is_refused(name):
+    registry = ToolRegistry(max_tools=MAX_SESSION_TOOLS)
+    registry.include(_named(name))
+    assert registry.session_entries() == []
+    with pytest.raises(ToolDefinitionError, match="must be 1 to 64"):
+        ToolRegistry().tool(name=name, description="x.")(_no_args)
+
+
+@pytest.mark.parametrize(("given", "sent"), [(60.0, 30000), (0.2, 1000), (12.5, 12500)])
+def test_a_directly_built_tool_s_timeout_is_kept_in_range(caplog, given, sent):
+    tool = Tool("t", "A tool.", {"type": "object", "properties": {}}, _ok, given, False)
+    with caplog.at_level(logging.WARNING):
+        assert tool.session_entry()["timeoutMs"] == sent
+    assert any("out of Roark's range" in r.getMessage() for r in caplog.records) is (given != 12.5)
+
+
+def test_the_byte_count_matches_javascript_for_non_ascii():
+    # node -e 'console.log(Buffer.byteLength(JSON.stringify([{name:"é",d:"日本 😀"}])))' -> 33
+    from roark_device.tools import _json_bytes
+
+    assert _json_bytes([{"name": "é", "d": "日本 😀"}]) == 33
+    assert _json_bytes([{"a": 1, "b": [True, None]}]) == len(b'[{"a":1,"b":[true,null]}]')
+
+
+def test_the_decorator_counts_the_description_as_javascript_does():
+    registry = ToolRegistry()
+    with pytest.raises(ToolDefinitionError, match="description"):
+        # 600 characters to Python, 1200 to JavaScript: over the limit.
+        registry.tool(name="emoji", description="😀" * 600)(_no_args)
+    registry.tool(name="fits", description="😀" * 512)(_no_args)
+
+
+def test_a_tool_that_is_not_valid_json_is_left_out(caplog):
+    registry = ToolRegistry(max_tools=MAX_SESSION_TOOLS)
+    nan = {"type": "object", "properties": {"x": {"type": "number", "maximum": float("nan")}}}
+    registry.include(Tool("nan", "NaN.", nan, _ok, 5.0, False))
+    registry.include(_named("surrogate", "bad \ud800 text"))
+    registry.include(_named("good"))
+    with caplog.at_level(logging.WARNING):
+        assert [e["name"] for e in registry.session_entries()] == ["good"]
+    assert sum("not valid JSON" in r.getMessage() for r in caplog.records) == 2
+
+
+def test_a_lone_surrogate_in_the_context_does_not_fail_the_call():
+    assert fit_context("snapshot \ud800 end") == "snapshot ? end"

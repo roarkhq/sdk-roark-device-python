@@ -50,6 +50,12 @@ def add_parser(sub: Any) -> None:
         help="device tools to offer, on top of roark-device.toml's (repeatable)",
     )
     p.add_argument(
+        "--session-tools",
+        action="store_true",
+        help="send the --tools with each call (up to 64, full JSON Schema), "
+        "for an agent whose deviceToolSource is DEVICE",
+    )
+    p.add_argument(
         "-k", "--only", metavar="TEXT", help="run the scenarios whose name or file contains TEXT"
     )
     p.add_argument(
@@ -97,11 +103,11 @@ def run(args: argparse.Namespace, config: DeviceConfig) -> int:
     from roark_device.evals.report import to_json, to_junit, to_text
     from roark_device.evals.scenario import load_scenarios
     from roark_device.evals.speech import Speaker
-    from roark_device.tool_loader import load_all
+    from roark_device.tool_loader import load_all, tool_limit
 
     _quiet_logs(args.verbose)
     scenarios = load_scenarios(args.scenarios, only=args.only)
-    tools = load_all(config.tools, config)
+    tools = load_all(config.tools, config, max_tools=tool_limit(config))
     tools.defaults = builtin_tools()  # a device answers the built-ins its tools leave out
     for scenario in scenarios:
         for expected in scenario.expect.tools:

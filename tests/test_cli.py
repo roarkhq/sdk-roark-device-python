@@ -116,3 +116,22 @@ def test_pipecat_logs_only_warnings_unless_verbose(capsys):
     finally:
         loguru_logger.remove()
         loguru_logger.add(sys.stderr)
+
+
+def test_run_takes_session_tools(monkeypatch, tmp_path):
+    from roark_device import cli
+
+    seen = {}
+
+    async def fake_run(config, *, keyboard, once):
+        seen["session_tools"] = config.session_tools
+        return 0
+
+    monkeypatch.setattr(cli, "_run", fake_run)
+    monkeypatch.setenv("ROARK_API_KEY", "k")
+    monkeypatch.setenv("ROARK_AGENT_ID", "a")
+    (tmp_path / "empty.toml").write_text("")
+    assert main(["run", "--config", str(tmp_path / "empty.toml"), "--session-tools"]) == 0
+    assert seen == {"session_tools": True}
+    assert main(["run", "--config", str(tmp_path / "empty.toml")]) == 0
+    assert seen == {"session_tools": False}

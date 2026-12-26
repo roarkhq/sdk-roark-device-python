@@ -145,3 +145,31 @@ def test_cli_run_with_a_broken_tools_module_is_a_config_error(tmp_path, monkeypa
     monkeypatch.setenv("ROARK_AGENT_ID", "a")
     assert main(["run", "--push-to-talk", "--tools", "missing_tools.py"]) == 78
     assert "not found" in capsys.readouterr().err
+
+
+def test_tool_limit_follows_session_tools():
+    from roark_device.config import DeviceConfig
+    from roark_device.tool_loader import tool_limit
+    from roark_device.tools import MAX_DEVICE_TOOLS, MAX_SESSION_TOOLS
+
+    assert tool_limit(DeviceConfig()) == MAX_DEVICE_TOOLS
+    assert tool_limit(DeviceConfig(session_tools=True)) == MAX_SESSION_TOOLS
+
+
+def test_the_tools_command_prints_session_entries_with_session_tools(tmp_path, capsys, monkeypatch):
+    import json
+
+    from roark_device.cli import _tools
+    from roark_device.config import DeviceConfig
+
+    module = tmp_path / "my_tools.py"
+    module.write_text(
+        "from roark_device import ToolRegistry\n"
+        "registry = ToolRegistry(max_tools=64)\n"
+        "for i in range(20):\n"
+        "    registry.tool(name=f't{i}', description='A tool.')(lambda: 'ok')\n"
+    )
+    assert _tools([str(module)], DeviceConfig(session_tools=True)) == 0
+    entries = json.loads(capsys.readouterr().out)
+    assert len(entries) == 20
+    assert set(entries[0]) == {"name", "description", "parameters", "changesData", "timeoutMs"}

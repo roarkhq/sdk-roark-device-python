@@ -8,6 +8,12 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- `roark-device run --session-tools` and `roark-device eval --session-tools`, or
+  `session_tools = true` in roark-device.toml (`DeviceConfig.session_tools`), send the
+  `--tools` as session tools, with up to 64 loaded; `RoarkDevice.from_config` follows
+  the setting. `roark-device tools` then prints the entries as each call sends them.
+- `context = "..."` in roark-device.toml (`DeviceConfig.context`): text for the
+  agent's prompt with each call.
 - Session tools follow Roark's limits, so one bad tool can't make Roark refuse
   the whole call. A description over 1024 characters (counted as JavaScript does)
   is cut, with a warning. A tool with a name Roark refuses, a reserved name

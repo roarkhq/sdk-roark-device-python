@@ -460,6 +460,7 @@ async def run_scenario(
         on_call_ended=ended,
         **device_kwargs,
     )
+    convo.registry.max_tools = device.registry.max_tools  # 64 with session tools
     convo.registry.extend(tools)
     convo.registry.defaults = device.registry.defaults
     device.registry = convo.registry

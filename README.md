@@ -90,6 +90,8 @@ See [`deploy/roark-device.toml.example`](deploy/roark-device.toml.example) for e
 | `wake_threshold` | `0.5` | Raise it if the device wakes by itself, lower it if it misses you |
 | `input_device` / `output_device` | system default | PortAudio index or part of the name |
 | `half_duplex` | `true` | Mutes the microphone while the agent speaks, so it never hears itself |
+| `session_tools` | `false` | Sends the device's tools with each call (up to 64, full JSON Schema) for an agent whose `deviceToolSource` is `DEVICE`. See [Session tools and context](#session-tools-and-context) |
+| `context` | none | Text added to the agent's prompt for each call (up to 8 KB). See [Session tools and context](#session-tools-and-context) |
 | `echo_cancellation` | `false` | SpeexDSP echo cancellation (the `[aec]` extra). Lets you talk over the agent |
 | `silence_timeout_secs` | `30` | Ends the call after this long with nobody speaking |
 | `max_call_secs` | `600` | Ends any call after this long |
@@ -207,6 +209,8 @@ An agent set to take its device tools from the device (`deviceToolSource: DEVICE
 ```python
 device = RoarkDevice(api_key, agent_id, session_tools=True, context=home_snapshot)
 ```
+
+From the command line, `roark-device run --tools my_tools.py --session-tools` (or `eval ... --session-tools`) sends the `--tools` this way. So does `session_tools = true` in roark-device.toml. A fixed `context = "..."` there goes with each call too.
 
 Both go with the mint. An API from before these fields refuses them with a 400 saying the key is unrecognized, and the device then mints again without them. Any other 400 (an invalid tool schema, say) fails the call. A refused `tools` is logged as a warning, because the agent is left with only the tools configured on it.
 

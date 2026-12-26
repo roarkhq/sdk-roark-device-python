@@ -97,3 +97,37 @@ def test_device_from_config():
     assert (device.api_key, device.agent_id, device.base_url) == ("k", "a", DEFAULT_BASE_URL)
     assert device.max_call_secs == 60.0
     assert device.half_duplex is False
+
+
+def test_session_tools_from_config(tmp_path):
+    path = tmp_path / "session.toml"
+    path.write_text("session_tools = true\n")
+    config = load_config(path, api_key="k", agent_id="a")
+    assert config.session_tools is True
+    device = RoarkDevice.from_config(config)
+    assert device.session_tools is True and device.registry.max_tools == 64
+    assert RoarkDevice.from_config(config, session_tools=False).session_tools is False
+    empty = tmp_path / "empty.toml"
+    empty.write_text("")
+    assert load_config(empty, api_key="k", agent_id="a").session_tools is False
+
+
+def test_session_tools_must_be_a_bool(tmp_path):
+    path = tmp_path / "bad.toml"
+    path.write_text('session_tools = "yes"\n')
+    with pytest.raises(ConfigError):
+        load_config(path)
+
+
+def test_context_from_config(tmp_path):
+    path = tmp_path / "ctx.toml"
+    path.write_text('context = "In the kitchen."\n')
+    device = RoarkDevice.from_config(load_config(path, api_key="k", agent_id="a"))
+    assert device.context == "In the kitchen."
+    assert (
+        RoarkDevice.from_config(load_config(path, api_key="k", agent_id="a"), context="x").context
+        == "x"
+    )
+    empty = tmp_path / "empty.toml"
+    empty.write_text("")
+    assert RoarkDevice.from_config(load_config(empty, api_key="k", agent_id="a")).context is None

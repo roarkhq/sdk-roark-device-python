@@ -179,8 +179,11 @@ class RoarkDevice:
         from roark_device.tool_loader import load_all
 
         api_key, agent_id = config.require_credentials()
+        kwargs.setdefault("session_tools", config.session_tools)
+        if config.context is not None:
+            kwargs.setdefault("context", config.context)
         if tools is None:
-            limit = MAX_SESSION_TOOLS if kwargs.get("session_tools") else MAX_DEVICE_TOOLS
+            limit = MAX_SESSION_TOOLS if kwargs["session_tools"] else MAX_DEVICE_TOOLS
             tools = load_all(config.tools, config, max_tools=limit)
         device = cls(
             api_key,

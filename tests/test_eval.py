@@ -773,3 +773,23 @@ times = 1
     [trip] = suite.scenarios[0].tool_calls
     assert trip.name == "get_time" and trip.error is None
     assert trip.result is not None and trip.result.startswith("It's ")
+
+
+@pytest.mark.parametrize("calls_the_tool", [True, False], ids=["tool", "told-at-start"])
+async def test_the_time_example_passes_with_or_without_a_get_time_call(
+    api, tmp_path, calls_the_tool
+):
+    example = (Path(__file__).parent.parent / "examples" / "evals" / "time.toml").read_text()
+    expect = example[example.index("[expect]") :]
+    body = (
+        FAST + '\nname = "Time"\n\n[[turns]]\naudio = "u1.wav"\n\n[[turns]]\naudio = "u2.wav"\n\n'
+    )
+    path = scenario_file(tmp_path, "time", body + expect)
+    first: dict[str, Any] = {"heard": "What time is it right now?", "reply": "It's 6:09 PM."}
+    if calls_the_tool:
+        first = {**first, "tool": ("get_time", {}), "reply": "{result}"}
+    suite = await run_one(
+        api, path, agent_with([first, {"heard": "Thanks, goodbye."}]), ToolRegistry()
+    )
+    assert suite.ok, to_text(suite)
+    assert len(suite.scenarios[0].tool_calls) == (1 if calls_the_tool else 0)

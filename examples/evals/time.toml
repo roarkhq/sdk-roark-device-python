@@ -1,4 +1,7 @@
-# The agent answers "what time is it" with the device's get_time tool.
+# The agent tells the time. Roark tells the agent the device's local time when the
+# session starts (from the time zone the device sends), so it can answer with no
+# tool call; an agent on an API that does not do that yet calls the device's get_time
+# tool instead. Either passes: the check is that a time is said, not how it was found.
 name = "Time from the device"
 
 [[turns]]
@@ -9,7 +12,6 @@ say = "Thanks, goodbye."   # "goodbye" is a stop phrase: the device hangs up her
 
 [expect]
 max_duration_secs = 60
-
-[[expect.tools]]
-name = "get_time"
-times = 1
+# "6:09 PM", "18:09", "six o'clock", "half past six", "noon".
+agent_matches = ["\\d{1,2}[:.]\\d{2}|\\d{1,2} ?[ap]\\.? ?m\\b|o'?clock|(half|quarter|minutes?|\\d+) (past|to) |noon|midnight"]
+# No [[expect.tools]]: get_time is neither required nor forbidden.

@@ -3,6 +3,9 @@
 
 # base_url = "https://api.roark.ai"
 # app_url = "https://platform.roark.ai"   # where printed conversation links point
+# The device's IANA time zone, so the agent knows the local time. Detected when unset
+# ($TZ, /etc/timezone, /etc/localtime); ROARK_TIMEZONE also sets it.
+# timezone = "Europe/Malta"
 
 # Wake word: a pre-trained openWakeWord model (hey_jarvis, alexa, hey_mycroft, hey_rhasspy),
 # a path to your own .onnx model, "push-to-talk", or "porcupine".

@@ -17,11 +17,25 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   answered after N ms`. `roark-device tools` lists the built-ins in effect on
   stderr, separate from your own entries on stdout; `roark-device tools --builtin`
   prints their entries. `roark-device eval` counts built-ins as loaded.
+- The device sends its local time zone with each call, so Roark can tell the agent
+  the local time when the session starts. The mint body carries `timezone`, the
+  device's IANA zone, and `utcOffsetMinutes`, which always comes from the device's
+  clock. The zone is the new `timezone` setting (roark-device.toml, or
+  `ROARK_TIMEZONE`) when set; otherwise it is detected from `$TZ`, `/etc/timezone`,
+  the `/etc/localtime` link, then `tzlocal` if installed. When no zone is found,
+  only the offset is sent. An unknown `timezone` setting is a configuration
+  error. `roark-device run` prints the zone it found. `mint_device_conversation`
+  takes `timezone=` and `utc_offset_minutes=`, and `RoarkDevice` takes `timezone=`.
+- Against a Roark API that does not accept these fields yet, a 400 that names them
+  is retried once without them, with one INFO line, so the call still goes ahead.
 
 ### Changed
 
 - `roark-device tools` with no tools of your own now prints `[]`, lists the
   built-ins on stderr and exits 0; before, it said "No device tools" and exited 1.
+- `examples/evals/time.toml` checks that the agent says a time, and no longer
+  requires a `get_time` call. It passes whether the agent was told the time at
+  session start or called the tool.
 
 ## [0.2.0] - 2026-12-25
 

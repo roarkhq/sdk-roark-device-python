@@ -1,6 +1,7 @@
 """Device tools for the eval examples: the time on the device, and the weather (Open-Meteo, no key).
 
 Add their entries to the agent first: ``roark-device tools examples/evals/tools.py``.
+The device also has both built in, so this file is only needed to change them.
 """
 
 from __future__ import annotations

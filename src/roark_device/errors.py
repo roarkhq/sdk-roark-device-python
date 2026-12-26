@@ -125,6 +125,8 @@ class RoarkApiError(RoarkDeviceError):
         self.code = code
         self.retry_after = retry_after
         self.step = step
+        # The response body as received, when there was one.
+        self.body: Any = None
 
     @property
     def retryable(self) -> bool:
@@ -186,9 +188,11 @@ def api_error_of(
             return api_error_of(status, nested, step=step, retry_after=retry_after)
     elif isinstance(body, str) and body:
         message = body[:300]
-    return RoarkApiError(
+    error = RoarkApiError(
         message, status=status, code=code, retry_after=_seconds(retry_after), step=step
     )
+    error.body = body
+    return error
 
 
 def _seconds(value: str | None) -> float | None:

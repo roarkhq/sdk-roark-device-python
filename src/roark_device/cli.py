@@ -169,6 +169,18 @@ async def run_device(device: Any, *, once: bool = False) -> int:
     return EXIT_OK if result.ok else EXIT_FAILED
 
 
+def _local_time_line(configured: str | None) -> str:
+    from roark_device.local_time import detect_timezone, utc_offset_minutes
+
+    offset = utc_offset_minutes()
+    sign = "+" if offset >= 0 else "-"
+    utc = f"UTC{sign}{abs(offset) // 60:02d}:{abs(offset) % 60:02d}"
+    zone = detect_timezone(configured)
+    if zone:
+        return f"Local time zone: {zone} (device clock {utc})"
+    return f"Local time zone: not detected, sending {utc} only (set timezone in roark-device.toml)"
+
+
 async def _run(config: DeviceConfig, *, keyboard: bool, once: bool) -> int:
     from roark_device.client import RoarkDevice
     from roark_device.tool_loader import load_all
@@ -191,6 +203,7 @@ async def _run(config: DeviceConfig, *, keyboard: bool, once: bool) -> int:
     if device.registry.default_tools:
         names = ", ".join(t.name for t in device.registry.default_tools)
         print(f"Built-in device tools: {names}", file=sys.stderr)
+    print(_local_time_line(config.timezone), file=sys.stderr)
     if engine.name != "push-to-talk":
         print(f"Listening for “{engine.name.replace('_', ' ')}”. Ctrl+C to quit.", file=sys.stderr)
     return await run_device(device, once=once)

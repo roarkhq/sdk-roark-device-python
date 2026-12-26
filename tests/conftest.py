@@ -38,6 +38,7 @@ def _isolated_env(monkeypatch, tmp_path):
         "ROARK_AGENT_ID",
         "ROARK_BASE_URL",
         "ROARK_WAKE_WORD",
+        "ROARK_TIMEZONE",
         "ROARK_DEVICE_CONFIG",
         "PICOVOICE_ACCESS_KEY",
     ):

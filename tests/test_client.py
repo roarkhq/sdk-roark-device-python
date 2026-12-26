@@ -15,7 +15,7 @@ import pytest
 from fakes import FakeConnection
 from handshake import AGENT, API_KEY
 
-from roark_device import Backoff, DeviceState, RoarkApiError, RoarkDevice
+from roark_device import Backoff, ConfigError, DeviceState, RoarkApiError, RoarkDevice
 from roark_device.audio import earcon
 from roark_device.audio.memory import MemoryAudio
 from roark_device.call import EndReason
@@ -469,19 +469,87 @@ async def test_the_offer_poll_asks_for_a_long_poll(api):
 # --- a session opened ahead of the wake (warm_session) ---------------------------------------
 
 
-async def run_warm(api, **kwargs):
-    states: list[DeviceState] = []
-    device = make_device(api, warm_session=True, on_state=states.append, **kwargs)
+class ManualClock:
+    """The warm session's clock: time moves only when the test advances it."""
+
+    def __init__(self, now: float = 1000.0) -> None:
+        self.now = now
+        self._sleepers: list[tuple[float, asyncio.Future[None]]] = []
+
+    def __call__(self) -> float:
+        return self.now
+
+    async def sleep(self, secs: float) -> None:
+        fut: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self._sleepers.append((self.now + max(secs, 0.0), fut))
+        await fut
+
+    @property
+    def sleeping(self) -> int:
+        self._sleepers = [(t, f) for t, f in self._sleepers if not f.done()]
+        return len(self._sleepers)
+
+    def advance(self, secs: float) -> None:
+        self.now += secs
+        for t, fut in self._sleepers:
+            if t <= self.now + 1e-9 and not fut.done():
+                fut.set_result(None)
+
+
+def warm_device(api, **kwargs) -> tuple[RoarkDevice, PushToTalk, ManualClock]:
+    device = make_device(api, warm_session=True, **kwargs)
+    clock = ManualClock()
+    device._clock = clock
+    device._warm_sleep = clock.sleep
     ptt = PushToTalk()
     device._wake_word = ptt
+    return device, ptt, clock
+
+
+async def run_warm(api, **kwargs):
+    device, ptt, clock = warm_device(api, **kwargs)
     runner = asyncio.create_task(device.run())
-    await wait_until(lambda: api.count("open") == 1 and device._warm is not None)
-    return device, ptt, runner
+    await wait_until(lambda: device._warm is not None and clock.sleeping == 1)
+    return device, ptt, runner, clock
+
+
+async def stop(device, runner):
+    device.stop()
+    await asyncio.wait_for(runner, 15)
+
+
+def test_the_warm_session_timings_are_pinned():
+    import roark_device.client as c
+
+    assert c.SESSION_TOKEN_SECS == 3600
+    assert c.WARM_SESSION_CALL_MARGIN_SECS == 80
+    assert c.WARM_SESSION_MAX_AGE_SECS == 3000
+    assert c.WARM_SESSION_MIN_AGE_SECS == 60
+    assert c.WARM_SESSION_REROLL_LEAD_SECS == 15
+    assert c.WARM_SESSION_RETRY_SECS == 60
+    assert c.WARM_OFFER_WAIT_SECS == 10
+    assert c.WARM_EXIT_WAIT_SECS == 10
+
+
+@pytest.mark.parametrize(("max_call", "max_age"), [(600, 2920), (1800, 1720), (300, 3000)])
+def test_a_warm_session_is_used_only_while_the_longest_call_ends_inside_its_hour(
+    api, max_call, max_age
+):
+    device = make_device(api, warm_session=True, max_call_secs=max_call)
+    assert device.warm_max_age_secs() == max_age
+
+
+def test_warm_session_with_a_call_cap_too_long_for_the_hour_is_refused(api):
+    with pytest.raises(ConfigError, match="max_call_secs"):
+        make_device(api, warm_session=True, max_call_secs=3500)
+    with pytest.raises(ConfigError):
+        make_device(api, warm_session=True, max_call_secs=float("inf"))
+    make_device(api, max_call_secs=3500)  # fine without one
 
 
 async def test_with_a_warm_session_the_wake_goes_straight_to_starting_the_agent(api):
     contexts = itertools.chain(["snapshot at 09:00"], itertools.repeat("snapshot at the wake"))
-    device, ptt, runner = await run_warm(api, context=lambda: next(contexts))
+    device, ptt, runner, _ = await run_warm(api, context=lambda: next(contexts))
     assert api.steps() == ["mint", "open"]  # ready, and the agent not started
     before = len(api.calls)
     ptt.press()
@@ -493,26 +561,131 @@ async def test_with_a_warm_session_the_wake_goes_straight_to_starting_the_agent(
     assert api.first("connect").body["context"] == "snapshot at the wake"  # fresh, not the mint's
     # After the call, the next one is opened ahead again.
     await wait_until(lambda: api.count("open") == 2 and device._warm is not None)
-    device.stop()
-    await asyncio.wait_for(runner, 5)
+    await stop(device, runner)
     assert api.ended == 2  # the call's session, and the unused one at stop
 
 
-async def test_a_warm_session_is_replaced_before_its_hour_and_the_old_one_ended(api, monkeypatch):
+async def test_a_warm_session_is_replaced_before_its_limit_and_the_old_one_ended(api):
+    device, _, runner, clock = await run_warm(api)
+    first = device._warm
+    clock.advance(2920 - 15 - 1)  # not yet
+    await asyncio.sleep(0.05)
+    assert api.count("open") == 1
+    clock.advance(1)  # 15 s before its limit: the next is opened while it still serves
+    await wait_until(lambda: device._warm is not None and device._warm is not first)
+    await wait_until(lambda: api.ended == 1)  # then the old one is given back
+    assert api.count("connect") == 0  # never started: no agent, no billing
+    await stop(device, runner)
+    assert api.ended == api.count("open") == 2
+
+
+async def test_a_warm_session_past_its_limit_at_the_wake_is_not_used(api):
+    device, ptt, runner, clock = await run_warm(api)
+    clock.now += 2920  # a suspend: the loop slept through it
+    before = len(api.calls)
+    ptt.press()
+    await wait_until(lambda: api.count("answer") == 1)
+    at_wake = api.steps()[before:]
+    assert at_wake.index("mint") < at_wake.index("connect")  # a fresh one
+    assert api.ended >= 1  # and the stale one given back
+    await stop(device, runner)
+
+
+async def test_the_warm_age_runs_from_the_open_request(api, caplog):
+    device, _, clock = warm_device(api)
+    api.first_open_gate = asyncio.Event()
+    opening = asyncio.create_task(device.open_ahead())
+    await wait_until(lambda: api.count("open") == 1)
+    sent = clock.now
+    clock.advance(30)  # a slow response: the token's hour started at the request
+    api.first_open_gate.set()
+    opened = await opening
+    assert opened.opened_at == sent
+    assert opened.conversation_id is not None
+    await opened.end()
+    await opened.end()  # safe to repeat: no second request on the closed client
+    assert api.ended == 1
+    assert "Ending Roark session" not in caplog.text
+
+
+async def test_a_failed_mint_ahead_closes_its_client(api, http_clients):
+    device, _, _ = warm_device(api)
+    api.mint_responses = [(403, {"code": "forbidden", "message": "no"})]
+    with pytest.raises(RoarkApiError):
+        await device.open_ahead()
+    assert http_clients and all(c.closed for c in http_clients)
+
+
+async def test_a_failed_open_ahead_closes_its_client(api, http_clients):
+    device, _, _ = warm_device(api)
+    api.open_response = (403, {"code": "forbidden", "message": "no"})
+    with pytest.raises(RoarkApiError):
+        await device.open_ahead()
+    assert http_clients and all(c.closed for c in http_clients)
+
+
+async def test_a_wake_while_the_open_is_in_flight_ends_that_session_when_it_opens(api):
+    api.first_open_gate = asyncio.Event()
+    device, ptt, _ = warm_device(api)
+    runner = asyncio.create_task(device.run())
+    await wait_until(lambda: api.count("open") == 1)  # in flight, held by the API
+    ptt.press()
+    await wait_until(lambda: api.count("answer") == 1)  # the call goes ahead cold
+    ended = api.ended
+    api.first_open_gate.set()  # the held open completes after all...
+    await wait_until(lambda: api.ended > ended)  # ...and its session is given back
+    await stop(device, runner)
+    assert api.ended == api.count("open")  # no session left holding a slot
+
+
+async def test_stopping_while_the_open_is_in_flight_ends_that_session(api):
+    api.first_open_gate = asyncio.Event()
+    device, _, _ = warm_device(api)
+    runner = asyncio.create_task(device.run())
+    await wait_until(lambda: api.count("open") == 1)
+    device.stop()
+    await asyncio.sleep(0.05)
+    assert not runner.done()  # waits for the open still in flight
+    api.first_open_gate.set()
+    await asyncio.wait_for(runner, 5)
+    assert api.ended == 1
+
+
+async def test_a_failed_context_at_the_wake_clears_the_mint_time_one(api):
+    calls = itertools.count()
+
+    def context():
+        if next(calls) == 0:
+            return "snapshot at the mint"
+        raise RuntimeError("home assistant is down")
+
+    device, ptt, runner, _ = await run_warm(api, context=context)
+    ptt.press()
+    await wait_until(lambda: api.count("connect") == 1)
+    assert api.first("connect").body["context"] == ""  # not the snapshot from up to 50 min ago
+    await stop(device, runner)
+
+
+async def test_the_warm_attempt_waits_less_for_the_offer(api, monkeypatch):
     import roark_device.client as client_mod
 
-    monkeypatch.setattr(client_mod, "WARM_SESSION_MAX_AGE_SECS", 0.3)
-    device, _, runner = await run_warm(api)
-    await wait_until(lambda: api.count("open") >= 3)
-    await wait_until(lambda: api.ended >= 2)
-    assert api.count("connect") == 0  # never started: no agent, no billing
-    device.stop()
-    await asyncio.wait_for(runner, 5)
-    assert api.ended == api.count("open")  # every one given back
+    waits = []
+    real = client_mod.start_device_session
+
+    async def recording(opened, **kwargs):
+        waits.append(kwargs.get("offer_wait_secs"))
+        return await real(opened, **kwargs)
+
+    monkeypatch.setattr(client_mod, "start_device_session", recording)
+    device, ptt, runner, _ = await run_warm(api)
+    ptt.press()
+    await wait_until(lambda: api.count("answer") == 1)
+    assert waits == [client_mod.WARM_OFFER_WAIT_SECS]
+    await stop(device, runner)
 
 
 async def test_a_warm_session_that_cannot_start_falls_back_to_a_fresh_one(api):
-    device, ptt, runner = await run_warm(api)
+    device, ptt, runner, _ = await run_warm(api)
     api.connect_refusals = [(410, {"code": "session_expired", "message": "gone"})]
     before = len(api.calls)
     ptt.press()
@@ -521,22 +694,45 @@ async def test_a_warm_session_that_cannot_start_falls_back_to_a_fresh_one(api):
     ended = at_wake.index("end")  # the warm one, refused and ended...
     assert "connect" in at_wake[:ended] and "mint" not in at_wake[:ended]
     assert at_wake[ended + 1 : ended + 3] == ["mint", "open"]  # ...then a fresh start
-    device.stop()
-    await asyncio.wait_for(runner, 5)
+    # The fresh open at the wake has a connect right behind it: no prewarm opt-out.
+    assert [c.body for c in api.calls if c.step == "open"][1] is None
+    await stop(device, runner)
 
 
-async def test_a_failed_warm_open_is_retried(api, monkeypatch):
-    import roark_device.client as client_mod
-
-    monkeypatch.setattr(client_mod, "WARM_SESSION_RETRY_SECS", 0.05)
+async def test_a_failed_warm_open_is_retried_a_minute_later(api):
     api.mint_responses = [
         (503, {"code": "service_unavailable", "message": "down"}),
         (201, None),
     ]
-    device, _, runner = await run_warm(api)
+    device, _, clock = warm_device(api)
+    runner = asyncio.create_task(device.run())
+    await wait_until(lambda: api.count("mint") == 1 and clock.sleeping == 1)
+    clock.advance(59)
+    await asyncio.sleep(0.05)
+    assert api.count("mint") == 1
+    clock.advance(1)
+    await wait_until(lambda: device._warm is not None)
     assert api.count("mint") == 2
-    device.stop()
-    await asyncio.wait_for(runner, 5)
+    await stop(device, runner)
+
+
+async def test_the_warm_loop_survives_an_unexpected_error(api, caplog):
+    device, _, clock = warm_device(api)
+    real = device.open_ahead
+    failures = iter([KeyError("sessionId")])
+
+    async def flaky():
+        for e in failures:
+            raise e
+        return await real()
+
+    device.open_ahead = flaky  # type: ignore[method-assign]
+    runner = asyncio.create_task(device.run())
+    await wait_until(lambda: clock.sleeping == 1)
+    assert "KeyError" in caplog.text
+    clock.advance(60)
+    await wait_until(lambda: device._warm is not None)
+    await stop(device, runner)
 
 
 async def test_without_warm_session_nothing_is_opened_while_idle(api):
@@ -547,32 +743,50 @@ async def test_without_warm_session_nothing_is_opened_while_idle(api):
     await wait_until(lambda: device.state == DeviceState.IDLE)
     await asyncio.sleep(0.2)
     assert api.calls == []
-    device.stop()
-    await asyncio.wait_for(runner, 5)
+    await stop(device, runner)
 
 
-async def test_a_warm_session_is_opened_without_a_prewarm_and_a_wake_open_as_before(api):
-    device, ptt, runner = await run_warm(api)
+async def test_a_warm_session_is_opened_without_a_prewarm(api):
+    device, _, runner, _ = await run_warm(api)
     assert api.first("open").body == {"prewarm": False}  # no agent VM reserved for it
-    api.connect_refusals = [(410, {"code": "session_expired", "message": "gone"})]
-    ptt.press()
-    await wait_until(lambda: api.count("open") >= 2)
-    # The fallback opens at the wake: a connect follows at once, so it may be prewarmed.
-    assert [c.body for c in api.calls if c.step == "open"][1] is None
-    device.stop()
-    await asyncio.wait_for(runner, 5)
+    await stop(device, runner)
 
 
 async def test_an_api_without_the_prewarm_field_still_opens_the_warm_session(api):
     api.open_refusals = [
         (400, {"code": "validation_error", "message": "Unrecognized key(s) in object: 'prewarm'"})
     ]
-    device = make_device(api, warm_session=True)
-    device._wake_word = PushToTalk()
-    runner = asyncio.create_task(device.run())
-    await wait_until(lambda: device._warm is not None)
+    device, _, runner, _ = await run_warm(api)
     bodies = [c.body for c in api.calls if c.step == "open"]
     assert bodies[0] == {"prewarm": False} and bodies[1] in (None, {})  # sent again without it
     assert len(bodies) == 2
-    device.stop()
-    await asyncio.wait_for(runner, 5)
+    await stop(device, runner)
+
+
+def test_warm_session_comes_from_the_config_file(tmp_path):
+    from roark_device import load_config
+    from roark_device.tools import ToolRegistry
+
+    path = tmp_path / "roark-device.toml"
+    path.write_text("warm_session = true\n")
+    config = load_config(path, api_key=API_KEY, agent_id=AGENT)
+    assert config.warm_session is True
+    device = RoarkDevice.from_config(
+        config, audio=MemoryAudio(), wake_word=PushToTalk(), tools=ToolRegistry()
+    )
+    assert device.warm_session is True
+    from roark_device import DeviceConfig
+
+    plain = DeviceConfig(api_key=API_KEY, agent_id=AGENT)
+    assert plain.warm_session is False
+    device = RoarkDevice.from_config(
+        plain, audio=MemoryAudio(), wake_word=PushToTalk(), tools=ToolRegistry()
+    )
+    assert device.warm_session is False
+
+
+def test_the_cli_takes_warm_session():
+    from roark_device.cli import _parser as build_parser
+
+    assert build_parser().parse_args(["run", "--warm-session"]).warm_session is True
+    assert build_parser().parse_args(["run"]).warm_session is False

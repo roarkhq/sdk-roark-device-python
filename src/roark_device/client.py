@@ -29,8 +29,6 @@ import threading
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Any, TypeVar
 
-import aiohttp
-
 from roark_device.audio import earcon
 from roark_device.audio.base import AudioIO
 from roark_device.builtin_tools import builtin_tools
@@ -61,6 +59,7 @@ from roark_device.signaling import (
     mint_device_conversation,
     new_http_client,
     open_device_session,
+    session_clock,
     start_device_session,
 )
 from roark_device.tools import MAX_DEVICE_TOOLS, MAX_SESSION_TOOLS, ToolRegistry
@@ -74,11 +73,27 @@ F = TypeVar("F", bound=Callable[..., Any])
 ContextSource = str | Callable[[], str | Awaitable[str | None] | None]
 # How long the context function may take before the call goes ahead without it.
 CONTEXT_TIMEOUT_SECS = 3.0
-# A session opened ahead of the wake (warm_session) is replaced before its session token's
-# hour is up; the replaced one is ended so it gives its device slot back.
+# A session opened ahead of the wake (warm_session). Its session token lasts an hour from the
+# open request, and past that Roark refuses the call's status polls and its /end (404), even
+# mid-call. So it is used only while the longest call it could carry still ends inside that
+# hour: age < SESSION_TOKEN_SECS - max_call_secs - WARM_SESSION_CALL_MARGIN_SECS, and never
+# past WARM_SESSION_MAX_AGE_SECS. The margin covers /connect, held up to 20 s until the agent
+# has the answer, and about 60 s for the final /end and its retries.
+SESSION_TOKEN_SECS = 3600.0
+WARM_SESSION_CALL_MARGIN_SECS = 80.0
 WARM_SESSION_MAX_AGE_SECS = 50 * 60.0
+# Below this much usable life a warm session is not worth its slot: warm_session is refused.
+WARM_SESSION_MIN_AGE_SECS = 60.0
+# The replacement is opened this long before the old one's limit, so the device is not left
+# without one while it opens. Both hold a device slot for that moment.
+WARM_SESSION_REROLL_LEAD_SECS = 15.0
 # After a failed attempt to open one ahead, try again this much later (the wake mints anyway).
 WARM_SESSION_RETRY_SECS = 60.0
+# A warm session that /connect accepts but whose agent never offers falls back to a fresh one
+# after this, rather than the full OFFER_WAIT_SECS.
+WARM_OFFER_WAIT_SECS = 10.0
+# At exit, how long to wait for sessions still being opened or ended in the background.
+WARM_EXIT_WAIT_SECS = 10.0
 
 
 class DeviceState(enum.StrEnum):
@@ -168,7 +183,17 @@ class RoarkDevice:
         self.warm_session = warm_session
         self._warm: OpenedSession | None = None
         self._warm_task: asyncio.Task[None] | None = None
-        self._background: set[asyncio.Task[None]] = set()
+        # Opens and ends still running in the background (awaited at exit).
+        self._background: set[asyncio.Task[Any]] = set()
+        # The warm session's clock and sleep, for tests.
+        self._clock: Callable[[], float] = session_clock
+        self._warm_sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
+        if warm_session and self.warm_max_age_secs() < WARM_SESSION_MIN_AGE_SECS:
+            most = SESSION_TOKEN_SECS - WARM_SESSION_CALL_MARGIN_SECS - WARM_SESSION_MIN_AGE_SECS
+            raise ConfigError(
+                f"warm_session needs max_call_secs under {most:.0f} s (a call must end inside "
+                f"the session token's hour), not {max_call_secs!r}"
+            )
         self.connect_attempts = max(1, connect_attempts)
         self.backoff = backoff or Backoff()
         self.on_event = on_event
@@ -214,6 +239,7 @@ class RoarkDevice:
 
         api_key, agent_id = config.require_credentials()
         kwargs.setdefault("session_tools", config.session_tools)
+        kwargs.setdefault("warm_session", config.warm_session)
         if config.context is not None:
             kwargs.setdefault("context", config.context)
         if tools is None:
@@ -294,9 +320,16 @@ class RoarkDevice:
         context = await self._context_text()
         warm = self._take_warm()
         if warm is not None:
+            # No context at the wake (the function failed): clear the mint's, which may be
+            # most of an hour old, as a fresh call would go without one.
+            warm_context = "" if context is None and self.context is not None else context
             try:
                 session = await start_device_session(
-                    warm, connection_factory=self._connection_factory, tools=tools, context=context
+                    warm,
+                    connection_factory=self._connection_factory,
+                    tools=tools,
+                    context=warm_context,
+                    offer_wait_secs=WARM_OFFER_WAIT_SECS,
                 )
             except (RoarkApiError, SessionJoinError) as e:
                 logger.warning(
@@ -308,7 +341,7 @@ class RoarkDevice:
                 logger.info(
                     "Started session %s, opened %.0f s ahead of the wake",
                     session.session_id,
-                    warm.age_secs,
+                    self._clock() - warm.opened_at,
                 )
                 session.conversation_id = warm.conversation_id or session.session_id
                 return session
@@ -329,8 +362,8 @@ class RoarkDevice:
             await http.close()
             raise
         logger.info("Minted conversation %s", conversation.id)
-        # The mint already carries them; connect sends them only for a session opened ahead
-        # of the wake (not done here yet), where they would replace the mint's.
+        # The mint already carries the tools and context; only a session opened ahead of the
+        # wake sends them again at connect, where they replace the mint's.
         session = await join_device_session(
             self.base_url,
             conversation.client_token,
@@ -360,29 +393,61 @@ class RoarkDevice:
             await http.close()
             raise
         # Opened ahead of the wake word: no connect soon, so no agent VM is reserved for it.
+        sent = self._clock()  # the session token's hour runs from the request
         opened = await open_device_session(
             self.base_url, conversation.client_token, http=http, prewarm=False
         )
+        opened.opened_at = sent
         opened.conversation_id = conversation.id or opened.session_id
         return opened
 
+    def warm_max_age_secs(self) -> float:
+        """How old a session opened ahead may be and still carry a call: one of
+        ``max_call_secs`` must end inside its session token's hour."""
+        return min(
+            WARM_SESSION_MAX_AGE_SECS,
+            SESSION_TOKEN_SECS - self.max_call_secs - WARM_SESSION_CALL_MARGIN_SECS,
+        )
+
+    def _warm_age(self, session: OpenedSession) -> float:
+        return self._clock() - session.opened_at
+
     def _take_warm(self) -> OpenedSession | None:
-        """The session opened ahead, if there is a fresh one; it is the caller's now."""
+        """The session opened ahead, if one is young enough to carry a call; it is the
+        caller's now. An open still running is left to finish and is ended."""
         if self._warm_task is not None:
             self._warm_task.cancel()
             self._warm_task = None
         warm, self._warm = self._warm, None
         if warm is None:
             return None
-        if warm.age_secs >= WARM_SESSION_MAX_AGE_SECS:
+        if self._warm_age(warm) >= self.warm_max_age_secs():
             self._end_in_background(warm)
             return None
         return warm
 
-    def _end_in_background(self, session: OpenedSession) -> None:
-        task = asyncio.create_task(session.end(), name="roark-warm-end")
+    def _retain(self, task: asyncio.Task[Any]) -> None:
         self._background.add(task)
         task.add_done_callback(self._background.discard)
+
+    def _end_in_background(self, session: OpenedSession) -> None:
+        self._retain(asyncio.create_task(session.end(), name="roark-warm-end"))
+
+    def _end_if_opened(self, task: asyncio.Task[OpenedSession]) -> None:
+        if not task.cancelled() and task.exception() is None:
+            self._end_in_background(task.result())
+
+    async def _open_retained(self) -> OpenedSession:
+        """open_ahead in a task of its own. It is never cancelled: Roark may already hold the
+        session (and a device slot) when the response is still on its way, and only its id can
+        end it. If the waiter is cancelled, the session is ended once the open finishes."""
+        task = asyncio.create_task(self.open_ahead(), name="roark-warm-open")
+        self._retain(task)
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            task.add_done_callback(self._end_if_opened)
+            raise
 
     def _keep_warm(self) -> None:
         """While idle: have a session opened ahead of the wake (warm_session)."""
@@ -392,22 +457,37 @@ class RoarkDevice:
 
     async def _warm_loop(self) -> None:
         while not self._stopping.is_set():
-            if self._warm is not None and self._warm.age_secs >= WARM_SESSION_MAX_AGE_SECS:
-                stale, self._warm = self._warm, None
-                self._end_in_background(stale)
-            if self._warm is None:
-                try:
-                    self._warm = await self.open_ahead()
-                except (RoarkApiError, SessionJoinError, aiohttp.ClientError, OSError) as e:
-                    logger.warning(
-                        "Could not open a session ahead of the wake (%s); trying again in %.0f s",
-                        describe(e) if isinstance(e, RoarkApiError | SessionJoinError) else e,
-                        WARM_SESSION_RETRY_SECS,
-                    )
-                    await asyncio.sleep(WARM_SESSION_RETRY_SECS)
+            current = self._warm
+            if current is not None:
+                # Until shortly before its limit: then open the next while it still serves.
+                left = self.warm_max_age_secs() - self._warm_age(current)
+                if left > WARM_SESSION_REROLL_LEAD_SECS:
+                    await self._warm_sleep(left - WARM_SESSION_REROLL_LEAD_SECS)
                     continue
-                logger.info("Session %s open, ready for the wake word", self._warm.session_id)
-            await asyncio.sleep(max(0.05, WARM_SESSION_MAX_AGE_SECS - self._warm.age_secs))
+            try:
+                opened = await self._open_retained()
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # any failure: log it, wait, try again
+                logger.warning(
+                    "Could not open a session ahead of the wake (%s); trying again in %.0f s",
+                    describe(e) if isinstance(e, RoarkApiError | SessionJoinError) else repr(e),
+                    WARM_SESSION_RETRY_SECS,
+                )
+                if current is not None and self._warm is current:
+                    # Past its limit by the next try: give it back now.
+                    if (
+                        self._warm_age(current) + WARM_SESSION_RETRY_SECS
+                        >= self.warm_max_age_secs()
+                    ):
+                        self._warm = None
+                        self._end_in_background(current)
+                await self._warm_sleep(WARM_SESSION_RETRY_SECS)
+                continue
+            stale, self._warm = self._warm, opened
+            if stale is not None:
+                self._end_in_background(stale)
+            logger.info("Session %s open, ready for the wake word", opened.session_id)
 
     async def _drop_warm(self) -> None:
         if self._warm_task is not None:
@@ -418,6 +498,19 @@ class RoarkDevice:
         warm, self._warm = self._warm, None
         if warm is not None:
             await warm.end()
+        # Opens still running end their session when they finish; ends still running finish.
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + WARM_EXIT_WAIT_SECS
+        while self._background:
+            left = deadline - loop.time()
+            if left <= 0:
+                logger.warning(
+                    "%d session open or end still running at exit; its slot frees when "
+                    "the session token expires",
+                    len(self._background),
+                )
+                break
+            await asyncio.wait(set(self._background), timeout=left)
 
     def conversation_url(self, conversation_id: str | None) -> str | None:
         """The conversation's transcript in the Roark app, or None when the app is not known."""

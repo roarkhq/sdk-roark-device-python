@@ -71,6 +71,10 @@ class DeviceConfig:
     session_tools: bool = False
     # Text added to the agent's prompt for each call (at most 8 KB). See RoarkDevice(context=...).
     context: str | None = None
+    # While idle, keep a session opened ahead of the wake word, so the wake starts the agent
+    # about a second sooner. Holds one of the project's device slots. See
+    # RoarkDevice(warm_session=...) and the README.
+    warm_session: bool = False
 
     # End the call after this long with nobody speaking (neither side).
     silence_timeout_secs: float = 30.0

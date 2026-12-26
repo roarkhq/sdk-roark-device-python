@@ -351,6 +351,11 @@ def _parser() -> argparse.ArgumentParser:
         "for an agent whose deviceToolSource is DEVICE",
     )
     run.add_argument(
+        "--warm-session",
+        action="store_true",
+        help="while idle, keep a session opened ahead of the wake word (holds a device slot)",
+    )
+    run.add_argument(
         "--full-duplex",
         action="store_true",
         help="keep the microphone open while the agent speaks "
@@ -428,6 +433,8 @@ def main(argv: list[str] | None = None) -> int:
                 overrides["wake_word"] = "push-to-talk"
             if args.full_duplex:
                 overrides["half_duplex"] = False
+            if args.warm_session:
+                overrides["warm_session"] = True
         config = load_config(args.config, **overrides)
         if args.command in ("run", "eval") and args.tools:
             config.tools = [*config.tools, *args.tools]

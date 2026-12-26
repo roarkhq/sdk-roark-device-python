@@ -127,9 +127,21 @@ The unit runs as `pi`. Edit `User=` and the `ExecStart` path if yours differs. F
 - `forbidden` (device sessions not enabled), `unauthorized` (the key), `insufficient_permissions`, `resource_not_found` (the agent): `run` stops with exit code 78. A spent or lapsed session token after the mint is different: a new session fixes it, so that is retried.
 - `insufficient_credits` and `spend_cap_reached`: the device plays the error tone and goes back to idle. Topping up or raising the cap takes effect at the next wake.
 
-**A session opened ahead (`warm_session=True`).** Starting a call takes a mint, an open and a connect, and only the connect starts the agent. With `RoarkDevice(warm_session=True)`, `run()` does the mint and the open while it is idle, so the wake word goes straight to the connect, about a second sooner from a home connection. The tools and context are still sent at the wake, so they are current. The session is opened with `prewarm: false`, so Roark doesn't reserve an agent VM for a call that may be an hour away. It is replaced every 50 minutes (the old one is ended), and it is ended when `run()` exits. Nothing is billed until the connect.
+**A session opened ahead (`warm_session=True`).** Starting a call takes a mint, an open and a connect, and only the connect starts the agent. With `RoarkDevice(warm_session=True)` (`warm_session = true` in roark-device.toml, or `roark-device run --warm-session`), `run()` does the mint and the open while it is idle, so the wake word goes straight to the connect. That's about a second sooner from a home connection.
 
-It holds one of the project's device-session slots the whole time it waits. Roark allows 3 by default, per project and per API key, so three warm devices on one key take all three slots, and every other device call on that key is refused with `429 quota_exceeded`. Turn it on for at most two devices per key, or give each device its own key, or ask Roark for more slots.
+- **What's sent at the wake.** The tools and context are sent at the wake, so they are current. If the context function fails then, the context is cleared rather than left as it was at the mint.
+- **Prewarm.** The session is opened with `prewarm: false`, so Roark doesn't reserve an agent VM for a call that may be an hour away. Nothing is billed until the connect.
+- **Fallback.** If the warm session can't start (refused, or no offer within 10 s), a fresh one is minted.
+- **Its hour.** The session token lasts an hour from the open request. Past that, Roark refuses the call's status polls and its final `/end`, even mid-call. So a warm session is used only while a call of `max_call_secs` would still end inside that hour, with 80 s to spare: `min(50 min, 3600 - max_call_secs - 80)`. At the default 600 s that's 48 min 40 s. A `max_call_secs` that leaves less than a minute is a `ConfigError`.
+- **Suspend.** The age is counted on a clock that runs through a suspend (`CLOCK_BOOTTIME` on Linux). Elsewhere a suspend can make it look younger than it is. A session Roark has expired is refused at the connect and replaced by a fresh one.
+- **Replacement.** The next session is opened 15 s before the current one's limit, and the old one is ended once the new one is open. So for a second or so about every 48 minutes the device holds two slots. That's deliberate, so the device is never left without one.
+- **Exit and crashes.** At exit the session is ended, including one still being opened. A device that crashes ends nothing, and its slot frees when the session token expires, up to an hour later.
+
+**Device slots.** A warm session holds one of the project's device-session slots the whole time it waits. Roark allows 3 by default, counted per project and per API key.
+
+- Three warm devices on one key take all three, so every other device call on that key is refused with `429 quota_exceeded`. That includes `roark-device eval`, `talk()` and those devices' own cold starts.
+- A fourth warm device keeps retrying its open every minute, and its wake is refused too.
+- Turn warm sessions on for at most two devices per key, give each device its own key, or ask Roark for more slots.
 
 ## Use it from Python
 

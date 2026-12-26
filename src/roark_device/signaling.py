@@ -387,6 +387,15 @@ async def _post_dropping_unknown(
             optional = [f for f in optional if f not in refused]
 
 
+def session_clock() -> float:
+    """Seconds for a session token's age. They keep counting through a suspend
+    (CLOCK_BOOTTIME on Linux), as the token's hour does; monotonic where that is missing."""
+    boottime = getattr(time, "CLOCK_BOOTTIME", None)
+    if boottime is not None:
+        return time.clock_gettime(boottime)
+    return time.monotonic()
+
+
 @dataclass
 class OpenedSession:
     """A session opened but not started (``open_device_session``): the agent is not running.
@@ -400,7 +409,8 @@ class OpenedSession:
     ice_servers: list[Any]
     http: aiohttp.ClientSession
     base_url: str
-    opened_at: float = field(default_factory=time.monotonic)
+    # When the open was sent (session_clock): the session token's hour runs from there.
+    opened_at: float = field(default_factory=session_clock)
     conversation_id: str | None = None
     _ended: bool = False
 
@@ -414,7 +424,7 @@ class OpenedSession:
 
     @property
     def age_secs(self) -> float:
-        return time.monotonic() - self.opened_at
+        return session_clock() - self.opened_at
 
     async def end(self) -> None:
         """Safe to repeat: ends the session, and the agent's session with it, once."""
@@ -454,6 +464,7 @@ async def open_device_session(
     http = http or new_http_client()
     url = f"{base}/v1/web/voice/sessions"
     headers = {CLIENT_TOKEN_HEADER: client_token}
+    sent = session_clock()  # the token's hour starts at the request, not the response
     try:
         if prewarm is None:
             body = await _request(http, "POST", url, step="open", ok=(201, 200), headers=headers)
@@ -468,6 +479,7 @@ async def open_device_session(
             ice_servers=ice_servers_of(opened.get("iceServers")),
             http=http,
             base_url=base,
+            opened_at=sent,
         )
     except BaseException:
         if not http.closed:

@@ -125,6 +125,12 @@ def test_context_is_cut_to_the_limit_on_a_character_boundary():
     assert cut == "é" * (MAX_CONTEXT_BYTES // 2)
 
 
+def test_context_is_trimmed_before_it_is_measured():
+    assert fit_context("  \n hello \n ") == "hello"
+    text = " " * 100 + "x" * MAX_CONTEXT_BYTES + "\n"
+    assert fit_context(text) == "x" * MAX_CONTEXT_BYTES  # the padding never costs content
+
+
 def test_a_cut_in_the_middle_of_a_character_drops_that_character():
     text = "a" + "é" * MAX_CONTEXT_BYTES  # byte 8192 is the first half of an é
     cut = fit_context(text)

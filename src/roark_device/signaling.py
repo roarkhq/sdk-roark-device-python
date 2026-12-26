@@ -253,7 +253,9 @@ MAX_CONTEXT_BYTES = 8192
 
 
 def fit_context(text: str) -> str:
-    """``text`` cut to ``MAX_CONTEXT_BYTES`` of UTF-8, on a character boundary."""
+    """``text`` trimmed, then cut to ``MAX_CONTEXT_BYTES`` of UTF-8 on a character boundary
+    (as Roark measures it: it trims first)."""
+    text = text.strip()
     data = text.encode("utf-8")
     if len(data) <= MAX_CONTEXT_BYTES:
         return text

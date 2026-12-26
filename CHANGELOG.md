@@ -18,6 +18,21 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   `preroll_secs` is a `ConfigError`. Until the pre-roll has gone out, only a bound
   sized from it drops audio (the oldest first); a consumer that cannot keep up with
   the catch-up gets the usual cap after twice the owed frames.
+- `RoarkDevice(warm_session=True)` (`warm_session` in roark-device.toml, `roark-device
+  run --warm-session`): while `run()` is idle, a session is minted and opened ahead of
+  the wake word, with the agent not started, so the wake goes straight to starting it
+  with fresh tools and context (a context that fails at the wake clears the mint's).
+  That's about a second sooner from a home connection. It is opened with
+  `prewarm: false` (`open_device_session(prewarm=False)`; an API without the field
+  opens it as before), so Roark reserves no agent VM for it. It is used only while a
+  call of `max_call_secs` would end inside its session token's hour (counted from
+  the open request, through suspends on Linux), and replaced 15 s before that limit,
+  then the old one is ended. An open in flight is never cancelled: a session nobody
+  takes is ended once it opens. If it cannot start (refused, or no offer within
+  10 s), a fresh one is minted. It holds one of the project's device slots (3 per
+  project and per key by default) while it waits: see the README.
+  `open_device_session` and `start_device_session` are the two halves of
+  `join_device_session`.
 
 ### Changed
 

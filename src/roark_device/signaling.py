@@ -27,7 +27,7 @@ import logging
 import re
 import time
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 import aiohttp
@@ -256,6 +256,9 @@ async def _request(
 LOCAL_TIME_FIELDS = ("timezone", "utcOffsetMinutes")
 # Session tools and context (sent at mint and again at connect, where they replace the mint's).
 SESSION_FIELDS = ("tools", "context")
+# On the open: false says no connect is expected soon (a session opened ahead of the wake
+# word), so Roark does not reserve an agent VM for it. Absent means true.
+OPEN_FIELDS = ("prewarm",)
 # The most context a call takes, in bytes of UTF-8.
 MAX_CONTEXT_BYTES = 8192
 
@@ -384,6 +387,186 @@ async def _post_dropping_unknown(
             optional = [f for f in optional if f not in refused]
 
 
+def session_clock() -> float:
+    """Seconds for a session token's age. They keep counting through a suspend
+    (CLOCK_BOOTTIME on Linux), as the token's hour does; monotonic where that is missing."""
+    boottime = getattr(time, "CLOCK_BOOTTIME", None)
+    if boottime is not None:
+        return time.clock_gettime(boottime)
+    return time.monotonic()
+
+
+@dataclass
+class OpenedSession:
+    """A session opened but not started (``open_device_session``): the agent is not running.
+
+    It can wait for up to its session token's life (an hour) before ``start_device_session``,
+    which is how a device has a session ready before the wake word. ``end()`` ends it unused.
+    """
+
+    session_id: str
+    session_token: str
+    ice_servers: list[Any]
+    http: aiohttp.ClientSession
+    base_url: str
+    # When the open was sent (session_clock): the session token's hour runs from there.
+    opened_at: float = field(default_factory=session_clock)
+    conversation_id: str | None = None
+    _ended: bool = False
+
+    @property
+    def path(self) -> str:
+        return f"{self.base_url}/v1/web/voice/sessions/{self.session_id}"
+
+    @property
+    def auth(self) -> dict[str, str]:
+        return {SESSION_TOKEN_HEADER: self.session_token}
+
+    @property
+    def age_secs(self) -> float:
+        return session_clock() - self.opened_at
+
+    async def end(self) -> None:
+        """Safe to repeat: ends the session, and the agent's session with it, once."""
+        if self._ended:
+            return
+        self._ended = True
+        # The request and the client's close run together in a retained task, so a
+        # cancellation here cannot close the client under a request still ending the agent.
+        task = asyncio.create_task(
+            _end_and_close(self.http, f"{self.path}/end", self.auth, self.session_id)
+        )
+        _ENDING.add(task)
+        task.add_done_callback(_ENDING.discard)
+        try:
+            await asyncio.wait_for(asyncio.shield(task), END_TIMEOUT_SECS)
+        except Exception as e:
+            logger.warning(
+                "Ending Roark session %s failed: %s: %s", self.session_id, type(e).__name__, e
+            )
+
+
+async def open_device_session(
+    base_url: str,
+    client_token: str,
+    *,
+    http: aiohttp.ClientSession | None = None,
+    prewarm: bool | None = None,
+) -> OpenedSession:
+    """Spend the client token on a session (step 1). The agent does not start yet.
+
+    ``http``: a client to use; the session takes it over and closes it when it ends, or
+    when opening fails. ``prewarm=False``: no connect is expected within a minute or so
+    (a session opened ahead of the wake word), so Roark reserves no agent VM for it; an
+    API without the field opens it as before. Raises RoarkApiError.
+    """
+    base = base_url.rstrip("/")
+    http = http or new_http_client()
+    url = f"{base}/v1/web/voice/sessions"
+    headers = {CLIENT_TOKEN_HEADER: client_token}
+    sent = session_clock()  # the token's hour starts at the request, not the response
+    try:
+        if prewarm is None:
+            body = await _request(http, "POST", url, step="open", ok=(201, 200), headers=headers)
+        else:
+            body = await _post_dropping_unknown(
+                http, url, "open", (201, 200), headers, {"prewarm": prewarm}, OPEN_FIELDS
+            )
+        opened = _data(body, "open")
+        session = OpenedSession(
+            session_id=str(opened["sessionId"]),
+            session_token=str(opened["sessionToken"]),
+            ice_servers=ice_servers_of(opened.get("iceServers")),
+            http=http,
+            base_url=base,
+            opened_at=sent,
+        )
+    except BaseException:
+        if not http.closed:
+            await http.close()
+        raise
+    logger.info(
+        "Roark session %s opened (%d ICE servers)", session.session_id, len(session.ice_servers)
+    )
+    return session
+
+
+async def start_device_session(
+    opened: OpenedSession,
+    *,
+    connection_factory: ConnectionFactory | None = None,
+    offer_wait_secs: float = OFFER_WAIT_SECS,
+    offer_poll_secs: float = OFFER_POLL_SECS,
+    tools: list[dict[str, Any]] | None = None,
+    context: str | None = None,
+) -> DeviceSession:
+    """Start the hosted agent on an opened session and answer its offer (steps 2 to 4).
+
+    ``tools`` and ``context``, when given, go with the connect and replace the ones sent
+    at mint (a fresh home snapshot at wake, say). Raises RoarkApiError when the API
+    refuses a step, SessionJoinError when the call could not be set up. Either way, the
+    session has been ended.
+    """
+    make_connection = connection_factory or pipecat_connection
+    http, path, auth, session_id = opened.http, opened.path, opened.auth, opened.session_id
+
+    async def status() -> str | None:
+        """The session's status (for example SIGNALING, CONNECTED, ENDED, FAILED)."""
+        if opened._ended or http.closed:
+            return "ENDED"
+        body = await _request(http, "GET", path, step="poll", ok=(200,), headers=auth)
+        value = _data(body, "poll").get("status")
+        return value if isinstance(value, str) else None
+
+    connect_body = session_fields(tools, context)
+
+    async def connect() -> None:
+        if not connect_body:
+            await _request(http, "POST", f"{path}/connect", step="connect", ok=(200,), headers=auth)
+            return
+        await _post_dropping_unknown(
+            http, f"{path}/connect", "connect", (200,), auth, connect_body, SESSION_FIELDS
+        )
+
+    connecting = asyncio.create_task(connect())
+    connection: Answerer | None = None
+    try:
+        offer = await _wait_for_offer(
+            http, path, auth, connecting, wait_secs=offer_wait_secs, poll_secs=offer_poll_secs
+        )
+        connection = make_connection(opened.ice_servers)
+        await connection.initialize(sdp=offer["sdp"], type=offer.get("type", "offer"))
+        answer = connection.get_answer()
+        if not answer:
+            raise SessionJoinError("the WebRTC connection produced no answer to the agent's offer")
+        await _request(
+            http,
+            "POST",
+            f"{path}/answer",
+            step="answer",
+            ok=(200,),
+            headers=auth,
+            json={"sdp": answer["sdp"], "type": answer["type"]},
+        )
+        # /connect returns once the agent has the answer; its failure means no call.
+        await asyncio.wait_for(connecting, timeout=REQUEST_TIMEOUT_SECS)
+    except BaseException:
+        await _settle(connecting)
+        if connection is not None:
+            with contextlib.suppress(Exception):
+                await connection.disconnect()
+        await opened.end()
+        raise
+    logger.info("Roark session %s answered", session_id)
+    return DeviceSession(
+        connection=connection,
+        session_id=session_id,
+        ice_servers=opened.ice_servers,
+        status=status,
+        end=opened.end,
+    )
+
+
 async def join_device_session(
     base_url: str,
     client_token: str,
@@ -397,120 +580,22 @@ async def join_device_session(
 ) -> DeviceSession:
     """Open the session, start the hosted agent, answer its offer.
 
-    ``http``: a client to use (the one the mint used, so the session's requests reuse its
-    connection instead of a new TLS handshake). The session takes it over and closes it
-    when it ends, or when the join fails.
-
-    ``tools`` and ``context``, when given, go with the connect and replace the ones sent
-    at mint (a fresh home snapshot at wake, say). Raises RoarkApiError when the API
-    refuses a step, SessionJoinError when the call could not be set up. Either way, a
-    session that was opened has been ended.
+    ``open_device_session`` then ``start_device_session``. ``http``: a client to use (the
+    one the mint used, so the session's requests reuse its connection instead of a new TLS
+    handshake); the session takes it over and closes it when it ends, or when the join
+    fails. ``tools`` and ``context``, when given, go with the connect and replace the ones
+    sent at mint. Raises RoarkApiError when the API refuses a step, SessionJoinError when
+    the call could not be set up. Either way, a session that was opened has been ended.
     """
-    make_connection = connection_factory or pipecat_connection
-    base = base_url.rstrip("/")
-    http = http or new_http_client()
-    try:
-        opened = _data(
-            await _request(
-                http,
-                "POST",
-                f"{base}/v1/web/voice/sessions",
-                step="open",
-                ok=(201, 200),
-                headers={CLIENT_TOKEN_HEADER: client_token},
-            ),
-            "open",
-        )
-        session_id = str(opened["sessionId"])
-        session_token = str(opened["sessionToken"])
-        ice_servers = ice_servers_of(opened.get("iceServers"))
-        path = f"{base}/v1/web/voice/sessions/{session_id}"
-        auth = {SESSION_TOKEN_HEADER: session_token}
-        logger.info("Roark session %s opened (%d ICE servers)", session_id, len(ice_servers))
-
-        ended = False
-
-        async def end() -> None:
-            """Safe to repeat: ends the session, and the agent's session with it, once."""
-            nonlocal ended
-            if ended:
-                return
-            ended = True
-            # The request and the client's close run together in a retained task, so a
-            # cancellation here cannot close the client under a request still ending the agent.
-            task = asyncio.create_task(_end_and_close(http, f"{path}/end", auth, session_id))
-            _ENDING.add(task)
-            task.add_done_callback(_ENDING.discard)
-            try:
-                await asyncio.wait_for(asyncio.shield(task), END_TIMEOUT_SECS)
-            except Exception as e:
-                logger.warning(
-                    "Ending Roark session %s failed: %s: %s", session_id, type(e).__name__, e
-                )
-
-        async def status() -> str | None:
-            """The session's status (for example SIGNALING, CONNECTED, ENDED, FAILED)."""
-            if ended or http.closed:
-                return "ENDED"
-            body = await _request(http, "GET", path, step="poll", ok=(200,), headers=auth)
-            value = _data(body, "poll").get("status")
-            return value if isinstance(value, str) else None
-
-        connect_body = session_fields(tools, context)
-
-        async def connect() -> None:
-            if not connect_body:
-                await _request(
-                    http, "POST", f"{path}/connect", step="connect", ok=(200,), headers=auth
-                )
-                return
-            await _post_dropping_unknown(
-                http, f"{path}/connect", "connect", (200,), auth, connect_body, SESSION_FIELDS
-            )
-
-        connecting = asyncio.create_task(connect())
-        connection: Answerer | None = None
-        try:
-            offer = await _wait_for_offer(
-                http, path, auth, connecting, wait_secs=offer_wait_secs, poll_secs=offer_poll_secs
-            )
-            connection = make_connection(ice_servers)
-            await connection.initialize(sdp=offer["sdp"], type=offer.get("type", "offer"))
-            answer = connection.get_answer()
-            if not answer:
-                raise SessionJoinError(
-                    "the WebRTC connection produced no answer to the agent's offer"
-                )
-            await _request(
-                http,
-                "POST",
-                f"{path}/answer",
-                step="answer",
-                ok=(200,),
-                headers=auth,
-                json={"sdp": answer["sdp"], "type": answer["type"]},
-            )
-            # /connect returns once the agent has the answer; its failure means no call.
-            await asyncio.wait_for(connecting, timeout=REQUEST_TIMEOUT_SECS)
-        except BaseException:
-            await _settle(connecting)
-            if connection is not None:
-                with contextlib.suppress(Exception):
-                    await connection.disconnect()
-            await end()
-            raise
-        logger.info("Roark session %s answered", session_id)
-        return DeviceSession(
-            connection=connection,
-            session_id=session_id,
-            ice_servers=ice_servers,
-            status=status,
-            end=end,
-        )
-    except BaseException:
-        if not http.closed:
-            await http.close()
-        raise
+    opened = await open_device_session(base_url, client_token, http=http)
+    return await start_device_session(
+        opened,
+        connection_factory=connection_factory,
+        offer_wait_secs=offer_wait_secs,
+        offer_poll_secs=offer_poll_secs,
+        tools=tools,
+        context=context,
+    )
 
 
 async def _end_and_close(

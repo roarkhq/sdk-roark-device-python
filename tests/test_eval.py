@@ -793,3 +793,76 @@ async def test_the_time_example_passes_with_or_without_a_get_time_call(
     )
     assert suite.ok, to_text(suite)
     assert len(suite.scenarios[0].tool_calls) == (1 if calls_the_tool else 0)
+
+
+async def test_with_session_tools_a_scenario_sends_more_than_16_tools(api, tmp_path):
+    import dataclasses
+
+    path = scenario_file(tmp_path, "weather", WEATHER)
+    calls: list[str] = []
+    registry = ToolRegistry(max_tools=64)
+    registry.extend(weather_tools(calls).tools)
+    for i in range(20):
+        registry.tool(name=f"extra_{i}", description="An extra tool.")(_no_args)
+    config = dataclasses.replace(config_for(api), session_tools=True)
+    suite = await asyncio.wait_for(
+        run_suite(
+            [prepare(load_scenario(path), Speaker("off"))],
+            config,
+            tools=registry.tools,
+            connection_factory=lambda ice: agent_with(WEATHER_PLAN)(ice),
+            echo=False,
+        ),
+        30,
+    )
+    assert suite.ok, to_text(suite)
+    sent = api.first("mint").body["tools"]
+    names = [t["name"] for t in sent]
+    assert len(registry.tools) == 22 and names[:22] == [t.name for t in registry.tools]
+    assert calls == ["Valletta"]
+
+
+def _no_args() -> str:
+    return "ok"
+
+
+async def test_the_command_sends_session_tools_and_context_when_asked(
+    cli_env, api, tmp_path, capsys
+):
+    scenario_file(tmp_path, "weather", WEATHER)
+    (tmp_path / "roark-device.toml").write_text(
+        'app_url = "https://platform.roark.ai"\ncontext = "The device is in the kitchen."\n'
+    )
+    code = await _eval(["weather.toml", "--tools", "eval_tools.py", "--session-tools"])
+    assert code == 0, capsys.readouterr()
+    body = api.first("mint").body
+    assert [t["name"] for t in body["tools"]][:2] == ["get_weather", "get_time"]
+    assert body["tools"][0]["parameters"]["properties"]["location"]["type"] == "string"
+    assert body["context"] == "The device is in the kitchen."
+
+
+async def test_without_the_flag_the_command_sends_no_tools(cli_env, api, tmp_path, capsys):
+    scenario_file(tmp_path, "weather", WEATHER)
+    code = await _eval(["weather.toml", "--tools", "eval_tools.py"])
+    assert code == 0, capsys.readouterr()
+    assert "tools" not in api.first("mint").body
+    assert "context" not in api.first("mint").body
+
+
+async def test_the_command_loads_more_than_16_tools_with_session_tools(
+    cli_env, api, tmp_path, capsys
+):
+    scenario_file(tmp_path, "weather", WEATHER)
+    extra = "".join(
+        f"\n@device.tool(name='extra_{i}', description='An extra tool.')\n"
+        f"def extra_{i}() -> str:\n    return 'ok'\n"
+        for i in range(15)
+    )
+    module = tmp_path / "eval_tools.py"
+    module.write_text(
+        module.read_text().replace("device = ToolRegistry()", "device = ToolRegistry(max_tools=64)")
+        + extra
+    )
+    code = await _eval(["weather.toml", "--tools", "eval_tools.py", "--session-tools"])
+    assert code == 0, capsys.readouterr()
+    assert len(api.first("mint").body["tools"]) >= 17

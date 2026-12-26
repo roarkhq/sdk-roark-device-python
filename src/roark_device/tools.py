@@ -313,7 +313,8 @@ class ToolRegistry:
             more = (
                 ""
                 if self.max_tools >= MAX_SESSION_TOOLS
-                else f" (up to {MAX_SESSION_TOOLS} with session_tools=True)"
+                else f" (up to {MAX_SESSION_TOOLS} with session tools: --session-tools, "
+                "session_tools = true in roark-device.toml, or RoarkDevice(session_tools=True))"
             )
             raise ToolDefinitionError(
                 f"cannot add {tool.name!r}: a device offers at most {self.max_tools} tools{more}"

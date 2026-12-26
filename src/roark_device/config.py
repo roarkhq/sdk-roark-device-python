@@ -66,6 +66,11 @@ class DeviceConfig:
     half_duplex: bool = True
     echo_cancellation: bool = False
     earcons: bool = True
+    # Send the device's tools with each call (up to 64, full JSON Schema), for an agent whose
+    # deviceToolSource is DEVICE. See RoarkDevice(session_tools=...).
+    session_tools: bool = False
+    # Text added to the agent's prompt for each call (at most 8 KB). See RoarkDevice(context=...).
+    context: str | None = None
 
     # End the call after this long with nobody speaking (neither side).
     silence_timeout_secs: float = 30.0

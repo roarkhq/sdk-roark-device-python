@@ -183,11 +183,12 @@ def _local_time_line(configured: str | None) -> str:
 
 async def _run(config: DeviceConfig, *, keyboard: bool, once: bool) -> int:
     from roark_device.client import RoarkDevice
-    from roark_device.tool_loader import load_all
+    from roark_device.tool_loader import load_all, tool_limit
 
     check_wake_word(config)
     config.require_credentials()
-    tools = load_all(config.tools, config)  # before the audio, so a bad module fails fast
+    # Before the audio, so a bad module fails fast.
+    tools = load_all(config.tools, config, max_tools=tool_limit(config))
     audio = build_audio(config)
     engine = build_wake_word(config, keyboard=keyboard)
     device = RoarkDevice.from_config(
@@ -261,17 +262,32 @@ async def _test_mic(config: DeviceConfig, seconds: float, *, wake: bool) -> int:
 
 def _tools(targets: list[str], config: DeviceConfig, *, builtin: bool = False) -> int:
     from roark_device.builtin_tools import builtin_tools
-    from roark_device.tool_loader import load_all
+    from roark_device.tool_loader import load_all, tool_limit
 
     if builtin:
         print(json.dumps(builtin_tools().schemas(), indent=2))
         return 0
     if "." not in sys.path:
         sys.path.insert(0, ".")
-    registry = load_all(targets or config.tools, config)
+    registry = load_all(targets or config.tools, config, max_tools=tool_limit(config))
     registry.defaults = builtin_tools()
-    # stdout stays the user's own entries, so it can be pasted or piped as JSON.
-    print(json.dumps(registry.schemas(), indent=2))
+    # stdout stays the user's own entries, so it can be pasted or piped as JSON. With session
+    # tools, the entries as each call sends them (nothing goes on the agent).
+    if config.session_tools:
+        # What a call would send (session_entries drops what Roark would refuse, with a
+        # warning on stderr), keeping only the user's own tools, not the built-ins.
+        own = [t.name for t in registry.tools]
+        entries = [e for e in registry.session_entries() if e["name"] in own]
+        sent = {e["name"] for e in entries}
+        if left_out := [n for n in own if n not in sent]:
+            print(
+                "Left out of each call (Roark would refuse them; the warnings above say why): "
+                + ", ".join(left_out),
+                file=sys.stderr,
+            )
+    else:
+        entries = registry.schemas()
+    print(json.dumps(entries, indent=2))
     if not registry.tools:
         print(
             "No device tools of your own (pass a module or set tools in roark-device.toml).",
@@ -329,6 +345,12 @@ def _parser() -> argparse.ArgumentParser:
         help="device tools to offer: a .py path or module[:attribute] (repeatable)",
     )
     run.add_argument(
+        "--session-tools",
+        action="store_true",
+        help="send the --tools with each call (up to 64, full JSON Schema), "
+        "for an agent whose deviceToolSource is DEVICE",
+    )
+    run.add_argument(
         "--full-duplex",
         action="store_true",
         help="keep the microphone open while the agent speaks "
@@ -355,6 +377,11 @@ def _parser() -> argparse.ArgumentParser:
         help="a .py path or module[:attribute] (default: tools in roark-device.toml)",
     )
     tools.add_argument("--config", help="path to roark-device.toml")
+    tools.add_argument(
+        "--session-tools",
+        action="store_true",
+        help="print the entries as each call sends them (session tools), up to 64",
+    )
     tools.add_argument(
         "--builtin",
         action="store_true",
@@ -383,7 +410,8 @@ def main(argv: list[str] | None = None) -> int:
                 print(path)
             return 0
         if args.command == "tools":
-            return _tools(args.targets, load_config(args.config), builtin=args.builtin)
+            session = {"session_tools": True} if args.session_tools else {}
+            return _tools(args.targets, load_config(args.config, **session), builtin=args.builtin)
 
         overrides: dict[str, Any] = {
             "input_device": args.input_device,
@@ -393,6 +421,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.command in ("run", "eval"):
             overrides["agent_id"] = args.agent
             overrides["base_url"] = args.base_url
+            if args.session_tools:
+                overrides["session_tools"] = True
         if args.command == "run":
             if args.push_to_talk:
                 overrides["wake_word"] = "push-to-talk"

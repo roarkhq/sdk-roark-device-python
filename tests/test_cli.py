@@ -116,3 +116,74 @@ def test_pipecat_logs_only_warnings_unless_verbose(capsys):
     finally:
         loguru_logger.remove()
         loguru_logger.add(sys.stderr)
+
+
+def test_run_takes_session_tools(monkeypatch, tmp_path):
+    from roark_device import cli
+
+    seen = {}
+
+    async def fake_run(config, *, keyboard, once):
+        seen["session_tools"] = config.session_tools
+        return 0
+
+    monkeypatch.setattr(cli, "_run", fake_run)
+    monkeypatch.setenv("ROARK_API_KEY", "k")
+    monkeypatch.setenv("ROARK_AGENT_ID", "a")
+    (tmp_path / "empty.toml").write_text("")
+    assert main(["run", "--config", str(tmp_path / "empty.toml"), "--session-tools"]) == 0
+    assert seen == {"session_tools": True}
+    assert main(["run", "--config", str(tmp_path / "empty.toml")]) == 0
+    assert seen == {"session_tools": False}
+
+
+def _many_tools(path, extra: str = "") -> str:
+    path.write_text(
+        "from roark_device import ToolRegistry, Tool\n"
+        "registry = ToolRegistry(max_tools=64)\n"
+        "for i in range(17):\n"
+        "    registry.tool(name=f't{i}', description='A tool.')(lambda: 'ok')\n" + extra
+    )
+    return str(path)
+
+
+def test_run_loads_more_than_16_tools_with_session_tools(monkeypatch, tmp_path):
+    from roark_device import cli
+
+    class LoadedError(Exception):
+        pass
+
+    def stop(config):
+        raise LoadedError  # the tools loaded: stop before opening any audio
+
+    monkeypatch.setattr(cli, "build_audio", stop)
+    monkeypatch.setenv("ROARK_API_KEY", "k")
+    monkeypatch.setenv("ROARK_AGENT_ID", "a")
+    module = _many_tools(tmp_path / "many.py")
+    (tmp_path / "empty.toml").write_text("")
+    base = ["run", "--config", str(tmp_path / "empty.toml"), "--push-to-talk", "--tools", module]
+    with pytest.raises(LoadedError):
+        main([*base, "--session-tools"])
+    assert main(base) == EXIT_CONFIG  # 17 is past the 16 an agent's own tools allow
+
+
+def test_the_tools_command_prints_only_what_a_call_would_send(tmp_path, capsys):
+    import json
+
+    module = _many_tools(
+        tmp_path / "mixed.py",
+        "nan = {'type': 'object',\n"
+        "       'properties': {'x': {'type': 'number', 'maximum': float('nan')}}}\n"
+        "registry.include(Tool('end_call', 'Reserved.', {'type': 'object', 'properties': {}},"
+        " lambda: 'ok', 5.0, False))\n"
+        "registry.include(Tool('blank', ' ', {'type': 'object', 'properties': {}},"
+        " lambda: 'ok', 5.0, False))\n"
+        "registry.include(Tool('nan', 'NaN.', nan, lambda: 'ok', 5.0, False))\n",
+    )
+    assert main(["tools", module, "--session-tools"]) == 0
+    out = capsys.readouterr()
+    entries = json.loads(out.out)  # valid JSON: nothing NaN printed
+    assert [e["name"] for e in entries] == [f"t{i}" for i in range(17)]
+    assert "get_time" not in out.out  # built-ins are not the user's own
+    assert "Left out of each call" in out.err
+    assert "end_call, blank, nan" in out.err

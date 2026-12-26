@@ -24,7 +24,13 @@ from typing import Any
 
 from roark_device.config import DeviceConfig
 from roark_device.errors import ConfigError
-from roark_device.tools import MAX_DEVICE_TOOLS, Tool, ToolDefinitionError, ToolRegistry
+from roark_device.tools import (
+    MAX_DEVICE_TOOLS,
+    MAX_SESSION_TOOLS,
+    Tool,
+    ToolDefinitionError,
+    ToolRegistry,
+)
 
 HOOK = "device_tools"
 
@@ -112,6 +118,11 @@ def load_tools(target: str, config: DeviceConfig | None = None) -> list[Tool]:
     for value in found:
         tools.extend(_tools_of(value, config, target))
     return tools
+
+
+def tool_limit(config: DeviceConfig) -> int:
+    """How many tools the configured device may offer: 64 with session tools, else 16."""
+    return MAX_SESSION_TOOLS if config.session_tools else MAX_DEVICE_TOOLS
 
 
 def load_all(

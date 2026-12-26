@@ -127,6 +127,10 @@ The unit runs as `pi`. Edit `User=` and the `ExecStart` path if yours differs. F
 - `forbidden` (device sessions not enabled), `unauthorized` (the key), `insufficient_permissions`, `resource_not_found` (the agent): `run` stops with exit code 78. A spent or lapsed session token after the mint is different: a new session fixes it, so that is retried.
 - `insufficient_credits` and `spend_cap_reached`: the device plays the error tone and goes back to idle. Topping up or raising the cap takes effect at the next wake.
 
+**A session opened ahead (`warm_session=True`).** Starting a call takes a mint, an open and a connect, and only the connect starts the agent. With `RoarkDevice(warm_session=True)`, `run()` does the mint and the open while it is idle, so the wake word goes straight to the connect, about a second sooner from a home connection. The tools and context are still sent at the wake, so they are current. The session is opened with `prewarm: false`, so Roark doesn't reserve an agent VM for a call that may be an hour away. It is replaced every 50 minutes (the old one is ended), and it is ended when `run()` exits. Nothing is billed until the connect.
+
+It holds one of the project's device-session slots the whole time it waits. Roark allows 3 by default, per project and per API key, so three warm devices on one key take all three slots, and every other device call on that key is refused with `429 quota_exceeded`. Turn it on for at most two devices per key, or give each device its own key, or ask Roark for more slots.
+
 ## Use it from Python
 
 ```python

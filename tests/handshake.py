@@ -51,6 +51,8 @@ class FakeRoarkApi:
     # When set, mint waits for it: a call that stays in CONNECTING until the test releases it.
     mint_gate: asyncio.Event | None = None
     open_response: tuple[int, Any] | None = None
+    # open: answered with these first, one per request, before the usual behaviour.
+    open_refusals: list[tuple[int, Any]] = field(default_factory=list)
     connect_response: tuple[int, Any] | None = None
     # connect: answered with these first, one per request, before the usual behaviour.
     connect_refusals: list[tuple[int, Any]] = field(default_factory=list)
@@ -122,6 +124,9 @@ class FakeRoarkApi:
 
     async def open(self, request: web.Request) -> web.Response:
         await self._record("open", request)
+        if self.open_refusals:
+            status, body = self.open_refusals.pop(0)
+            return web.json_response(body, status=status)
         if self.open_response is not None:
             return web.json_response(self.open_response[1], status=self.open_response[0])
         self.answered.clear()

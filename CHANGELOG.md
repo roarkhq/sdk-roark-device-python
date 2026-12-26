@@ -23,8 +23,11 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   straight to starting it with fresh tools and context. That's about a second sooner
   from a home connection. It holds one of the project's device slots while it waits.
   It is replaced every 50 minutes, and the old one is ended. If it cannot start, a
-  fresh one is minted. `open_device_session` and `start_device_session` are the two
-  halves of `join_device_session`.
+  fresh one is minted. It is opened with `prewarm: false`
+  (`open_device_session(prewarm=False)`; an API without the field opens it as
+  before), so Roark reserves no agent VM for it. `open_device_session` and
+  `start_device_session` are the two halves of `join_device_session`. Three warm
+  devices on one key take all of a project's default 3 slots (see the README).
 
 ### Changed
 

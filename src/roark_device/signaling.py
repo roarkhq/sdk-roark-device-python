@@ -256,6 +256,9 @@ async def _request(
 LOCAL_TIME_FIELDS = ("timezone", "utcOffsetMinutes")
 # Session tools and context (sent at mint and again at connect, where they replace the mint's).
 SESSION_FIELDS = ("tools", "context")
+# On the open: false says no connect is expected soon (a session opened ahead of the wake
+# word), so Roark does not reserve an agent VM for it. Absent means true.
+OPEN_FIELDS = ("prewarm",)
 # The most context a call takes, in bytes of UTF-8.
 MAX_CONTEXT_BYTES = 8192
 
@@ -434,27 +437,31 @@ class OpenedSession:
 
 
 async def open_device_session(
-    base_url: str, client_token: str, *, http: aiohttp.ClientSession | None = None
+    base_url: str,
+    client_token: str,
+    *,
+    http: aiohttp.ClientSession | None = None,
+    prewarm: bool | None = None,
 ) -> OpenedSession:
     """Spend the client token on a session (step 1). The agent does not start yet.
 
     ``http``: a client to use; the session takes it over and closes it when it ends, or
-    when opening fails. Raises RoarkApiError.
+    when opening fails. ``prewarm=False``: no connect is expected within a minute or so
+    (a session opened ahead of the wake word), so Roark reserves no agent VM for it; an
+    API without the field opens it as before. Raises RoarkApiError.
     """
     base = base_url.rstrip("/")
     http = http or new_http_client()
+    url = f"{base}/v1/web/voice/sessions"
+    headers = {CLIENT_TOKEN_HEADER: client_token}
     try:
-        opened = _data(
-            await _request(
-                http,
-                "POST",
-                f"{base}/v1/web/voice/sessions",
-                step="open",
-                ok=(201, 200),
-                headers={CLIENT_TOKEN_HEADER: client_token},
-            ),
-            "open",
-        )
+        if prewarm is None:
+            body = await _request(http, "POST", url, step="open", ok=(201, 200), headers=headers)
+        else:
+            body = await _post_dropping_unknown(
+                http, url, "open", (201, 200), headers, {"prewarm": prewarm}, OPEN_FIELDS
+            )
+        opened = _data(body, "open")
         session = OpenedSession(
             session_id=str(opened["sessionId"]),
             session_token=str(opened["sessionToken"]),

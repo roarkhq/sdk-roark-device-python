@@ -549,3 +549,30 @@ async def test_without_warm_session_nothing_is_opened_while_idle(api):
     assert api.calls == []
     device.stop()
     await asyncio.wait_for(runner, 5)
+
+
+async def test_a_warm_session_is_opened_without_a_prewarm_and_a_wake_open_as_before(api):
+    device, ptt, runner = await run_warm(api)
+    assert api.first("open").body == {"prewarm": False}  # no agent VM reserved for it
+    api.connect_refusals = [(410, {"code": "session_expired", "message": "gone"})]
+    ptt.press()
+    await wait_until(lambda: api.count("open") >= 2)
+    # The fallback opens at the wake: a connect follows at once, so it may be prewarmed.
+    assert [c.body for c in api.calls if c.step == "open"][1] is None
+    device.stop()
+    await asyncio.wait_for(runner, 5)
+
+
+async def test_an_api_without_the_prewarm_field_still_opens_the_warm_session(api):
+    api.open_refusals = [
+        (400, {"code": "validation_error", "message": "Unrecognized key(s) in object: 'prewarm'"})
+    ]
+    device = make_device(api, warm_session=True)
+    device._wake_word = PushToTalk()
+    runner = asyncio.create_task(device.run())
+    await wait_until(lambda: device._warm is not None)
+    bodies = [c.body for c in api.calls if c.step == "open"]
+    assert bodies[0] == {"prewarm": False} and bodies[1] in (None, {})  # sent again without it
+    assert len(bodies) == 2
+    device.stop()
+    await asyncio.wait_for(runner, 5)

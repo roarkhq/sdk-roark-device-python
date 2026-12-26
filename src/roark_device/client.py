@@ -359,7 +359,10 @@ class RoarkDevice:
         except BaseException:
             await http.close()
             raise
-        opened = await open_device_session(self.base_url, conversation.client_token, http=http)
+        # Opened ahead of the wake word: no connect soon, so no agent VM is reserved for it.
+        opened = await open_device_session(
+            self.base_url, conversation.client_token, http=http, prewarm=False
+        )
         opened.conversation_id = conversation.id or opened.session_id
         return opened
 

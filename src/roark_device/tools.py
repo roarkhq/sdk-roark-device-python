@@ -160,15 +160,17 @@ class Tool:
             )
             description = _js_cut(description, MAX_DESCRIPTION_CHARS)
         # The registry refuses a timeout out of range, but a Tool built directly is not checked.
-        if isinstance(self.timeout, int | float) and math.isfinite(self.timeout):
+        given: Any = self.timeout
+        numeric = isinstance(given, int | float) and not isinstance(given, bool)
+        if numeric and math.isfinite(given):
             timeout = min(max(self.timeout, MIN_TIMEOUT_SECS), MAX_TIMEOUT_SECS)
         else:
-            timeout = DEFAULT_TIMEOUT_SECS  # NaN, infinite or not a number: the default
-        if timeout != self.timeout:
+            timeout = DEFAULT_TIMEOUT_SECS  # NaN, infinite, a bool or not a number: the default
+        if not numeric or timeout != given:
             logger.warning(
-                "Tool %r: a timeout of %g s is out of Roark's range; sending %g s",
+                "Tool %r: a timeout of %r s is out of Roark's range; sending %g s",
                 self.name,
-                self.timeout,
+                given,
                 timeout,
             )
         return {

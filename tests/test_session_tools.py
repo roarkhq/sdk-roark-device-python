@@ -640,3 +640,13 @@ def test_a_schema_with_a_value_json_cannot_hold_is_left_out(caplog):
     assert any(
         "'set'" in r.getMessage() and "not valid JSON" in r.getMessage() for r in caplog.records
     )
+
+
+@pytest.mark.parametrize("given", ["5", None, True])
+def test_a_timeout_that_is_not_a_number_at_all_gets_the_default(capsys, caplog, given):
+    tool = Tool("t", "A tool.", {"type": "object", "properties": {}}, _ok, given, False)  # type: ignore[arg-type]
+    with caplog.at_level(logging.WARNING):
+        assert tool.session_entry()["timeoutMs"] == 10000
+    [line] = [r.getMessage() for r in caplog.records if "out of Roark's range" in r.getMessage()]
+    assert f"a timeout of {given!r} s" in line and "sending 10 s" in line
+    assert "Logging error" not in capsys.readouterr().err

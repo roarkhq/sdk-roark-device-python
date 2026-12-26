@@ -137,6 +137,7 @@ class RoarkDevice:
         self.state = DeviceState.STOPPED
         self._running = False
         self._stopping = asyncio.Event()
+        self._trigger = asyncio.Event()
         self._call: Call | None = None
 
     @classmethod
@@ -293,6 +294,29 @@ class RoarkDevice:
         if self._call is not None:
             self._call.stop()
 
+    def end_call(self) -> bool:
+        """End the call in progress, if there is one, and keep ``run`` going.
+
+        The run loop goes back to listening for the wake word, as after any other
+        call, but plays no end tone (the call ends as ``EndReason.STOPPED``). For a
+        stop button, or a device that ends calls on its own clock. Returns whether
+        there was a call to end.
+        """
+        if self._call is None:
+            return False
+        self._call.stop()
+        return True
+
+    def trigger(self) -> None:
+        """Start a call as if the wake word had been heard: a button, a tap on a screen.
+
+        It counts only while ``run`` is listening for the wake word. A trigger during
+        a call, or while one starts, is dropped, so a tap mid-call does not start a
+        second call when the first one ends.
+        """
+        if self._running and self.state == DeviceState.IDLE:
+            self._trigger.set()
+
     async def run(self, *, once: bool = False) -> CallResult | None:
         """Listen for the wake word and hold calls until ``stop()``.
 
@@ -358,8 +382,13 @@ class RoarkDevice:
     async def _wait_for_wake(self, audio: AudioIO, engine: WakeWordEngine) -> bool:
         engine.reset()
         audio.drain_input()
+        self._trigger.clear()
         while not self._stopping.is_set():
             frame = await audio.read()
+            if self._trigger.is_set():
+                self._trigger.clear()
+                logger.info("Triggered")
+                return True
             if engine.feed(frame):
                 return True
         return False

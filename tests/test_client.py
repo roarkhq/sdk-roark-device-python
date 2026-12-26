@@ -244,3 +244,67 @@ def test_credentials_are_required():
         RoarkDevice(api_key="", agent_id="a")
     with pytest.raises(ConfigError):
         RoarkDevice(api_key="k", agent_id="")
+
+
+class HoldingConnection(ScriptedConnection):
+    """An agent that never ends the call itself."""
+
+    ending = "hold"
+
+
+async def test_end_call_ends_the_call_and_keeps_listening(api):
+    states: list[DeviceState] = []
+    ended = []
+    device = make_device(api, HoldingConnection, on_state=states.append, on_call_ended=ended.append)
+    ptt = PushToTalk()
+    device._wake_word = ptt
+    runner = asyncio.create_task(device.run())
+
+    assert device.end_call() is False  # no call yet
+    await wait_until(lambda: device.state == DeviceState.IDLE)
+    ptt.press()
+    await wait_until(lambda: device.state == DeviceState.IN_CALL and device._call is not None)
+    assert device.end_call() is True
+    await wait_until(lambda: api.ended == 1 and device.state == DeviceState.IDLE)
+    assert not runner.done()
+    assert ended[0].reason == EndReason.STOPPED
+    # No end tone for a call ended this way.
+    played = device._audio.played  # type: ignore[union-attr]
+    assert np.array_equal(played[0], earcon.wake())
+    assert not any(np.array_equal(p, earcon.end()) for p in played)
+    device.stop()
+    await asyncio.wait_for(runner, 5)
+    assert states[-2:] == [DeviceState.IDLE, DeviceState.STOPPED]
+
+
+async def test_trigger_starts_a_call_without_the_wake_word(api):
+    device = make_device(api)
+    device._wake_word = PushToTalk()  # never pressed
+    device.trigger()  # not running yet: dropped
+    runner = asyncio.create_task(device.run())
+
+    await wait_until(lambda: device.state == DeviceState.IDLE)
+    await asyncio.sleep(0.1)
+    assert api.ended == 0
+    device.trigger()
+    await wait_until(lambda: api.ended == 1 and device.state == DeviceState.IDLE)
+    device.stop()
+    await asyncio.wait_for(runner, 5)
+
+
+async def test_a_trigger_during_a_call_is_dropped(api):
+    device = make_device(api, HoldingConnection)
+    ptt = PushToTalk()
+    device._wake_word = ptt
+    runner = asyncio.create_task(device.run())
+
+    await wait_until(lambda: device.state == DeviceState.IDLE)
+    ptt.press()
+    await wait_until(lambda: device.state == DeviceState.IN_CALL and device._call is not None)
+    device.trigger()
+    device.end_call()
+    await wait_until(lambda: api.ended == 1 and device.state == DeviceState.IDLE)
+    await asyncio.sleep(0.2)
+    assert api.ended == 1 and device.state == DeviceState.IDLE  # no second call
+    device.stop()
+    await asyncio.wait_for(runner, 5)

@@ -35,6 +35,7 @@ import enum
 import inspect
 import json
 import logging
+import math
 import re
 import time
 import types
@@ -159,12 +160,17 @@ class Tool:
             )
             description = _js_cut(description, MAX_DESCRIPTION_CHARS)
         # The registry refuses a timeout out of range, but a Tool built directly is not checked.
-        timeout = min(max(self.timeout, MIN_TIMEOUT_SECS), MAX_TIMEOUT_SECS)
-        if timeout != self.timeout:
+        given: Any = self.timeout
+        numeric = isinstance(given, int | float) and not isinstance(given, bool)
+        if numeric and math.isfinite(given):
+            timeout = min(max(self.timeout, MIN_TIMEOUT_SECS), MAX_TIMEOUT_SECS)
+        else:
+            timeout = DEFAULT_TIMEOUT_SECS  # NaN, infinite, a bool or not a number: the default
+        if not numeric or timeout != given:
             logger.warning(
-                "Tool %r: a timeout of %g s is out of Roark's range; sending %g s",
+                "Tool %r: a timeout of %r s is out of Roark's range; sending %g s",
                 self.name,
-                self.timeout,
+                given,
                 timeout,
             )
         return {
@@ -354,8 +360,8 @@ class ToolRegistry:
             entry = tool.session_entry()
             try:
                 cost = _json_bytes(entry) + (1 if entries else 0)  # and the comma before it
-            except (ValueError, UnicodeEncodeError) as e:
-                # NaN/Infinity (not JSON) or a lone surrogate (not UTF-8): it cannot be sent.
+            except (ValueError, TypeError, UnicodeEncodeError) as e:
+                # NaN, Infinity or a set (not JSON), a lone surrogate (not UTF-8): unsendable.
                 logger.warning(
                     "Tool %r is left out of the call: it is not valid JSON (%s)", tool.name, e
                 )

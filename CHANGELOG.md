@@ -25,7 +25,9 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   `ToolRegistry.session_entries()`, `ToolRegistry(max_tools=...)` and
   `load_all(..., max_tools=...)` are the pieces.
 - `RoarkDevice(context=...)`: text for the agent's prompt with each call, either
-  a string or a sync or async function called at each call. It is cut to 8 KB.
+  a string or a function called at each call. An async function runs on the event
+  loop and a plain one in a worker thread. Either gets 3 s (`CONTEXT_TIMEOUT_SECS`),
+  and a result that is not a string is logged and left out. It is cut to 8 KB.
 - `mint_device_conversation` and `join_device_session` take `tools=` and
   `context=`. On connect they replace the values from the mint, which is meant for
   a session opened ahead of the wake.

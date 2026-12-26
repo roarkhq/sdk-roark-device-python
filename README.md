@@ -202,13 +202,13 @@ During a call the agent sends `tool_call_request` on the data channel and the de
 
 An agent set to take its device tools from the device (`deviceToolSource: DEVICE`) needs no tool entries in Roark: with `RoarkDevice(session_tools=True)` the device sends its tools with each call. That allows up to 64 tools instead of 16, each with its full JSON Schema (arrays, objects, integers and enums included). The built-ins your tools leave in place go too.
 
-`RoarkDevice(context=...)` adds text to the agent's prompt for each call, such as a snapshot of the home. Pass a string, or a function (sync or async) that the device calls at each call so the text is fresh. Up to 8 KB is sent, and anything longer is cut with a warning. If the function raises, the call goes ahead without context.
+`RoarkDevice(context=...)` adds text to the agent's prompt for each call, such as a snapshot of the home. Pass a string, or a function that the device calls at each call so the text is fresh. An async function runs on the event loop, and a plain function runs in a worker thread so a blocking fetch does not stall audio. Either gets 3 s (`CONTEXT_TIMEOUT_SECS`). Up to 8 KB is sent, and anything longer is cut with a warning. If the function raises, runs out of time or returns something other than a string, the call goes ahead without context and the log says why.
 
 ```python
 device = RoarkDevice(api_key, agent_id, session_tools=True, context=home_snapshot)
 ```
 
-Both go with the mint. An API from before these fields refuses them, and the device then mints again without them. A refused `tools` is logged as a warning, because the agent is left with only the tools configured on it.
+Both go with the mint. An API from before these fields refuses them with a 400 saying the key is unrecognized, and the device then mints again without them. Any other 400 (an invalid tool schema, say) fails the call. A refused `tools` is logged as a warning, because the agent is left with only the tools configured on it.
 
 [`examples/home_assistant`](examples/home_assistant) is a complete example: lights, switches, a thermostat and sensors over Home Assistant's REST API.
 

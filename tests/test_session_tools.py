@@ -191,6 +191,28 @@ async def test_fields_refused_one_after_another_are_each_dropped(api):
                 {"path": ["tools", 0], "message": "Unrecognized key(s) in object: 'context'"}
             ],
         },
+        # Zod flatten(): field-scoped messages.
+        {
+            "message": "Invalid body",
+            "errors": {
+                "formErrors": [],
+                "fieldErrors": {"tools": ["Unrecognized key(s) in object: 'context'"]},
+            },
+        },
+        # Zod format() / a path-keyed map.
+        {
+            "message": "Invalid body",
+            "details": {"tools.0": "Unrecognized key(s) in object: 'context'"},
+        },
+        {
+            "message": "Invalid body",
+            "details": {"tools": {"_errors": ["Unrecognized key(s) in object: 'context'"]}},
+        },
+        # A detail that only starts like the unknown-key form.
+        {"message": "Invalid body", "details": ["tools: Unrecognized key(s) in object: 'x'"]},
+        {"message": "Invalid body", "details": ["context: Unrecognized value"]},
+        # An unquoted listing takes only key-shaped names.
+        {"message": "Unrecognized key(s) in object: tools are not allowed"},
     ],
 )
 async def test_a_400_about_a_field_value_is_a_real_refusal(api, body):
@@ -210,6 +232,39 @@ async def test_an_unknown_key_issue_without_a_path_is_dropped(api):
     await mint_device_conversation(api.base_url, API_KEY, AGENT, tools=TOOLS, context="x")
     second = [c.body for c in api.calls if c.step == "mint"][1]
     assert "tools" not in second and second["context"] == "x"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"message": "Unrecognized key(s) in object: 'tools', 'context'"},
+        {"error": {"message": 'Unrecognized key(s) in object: "tools", "context"'}},
+        {
+            "message": "Invalid body",
+            "error": {
+                "message": "Invalid body",
+                "details": ["tools: unrecognized", "context: unrecognized"],
+            },
+        },
+        {
+            "message": "Invalid body",
+            "details": ["tools: unrecognized", "context: unrecognized key"],
+        },
+        {"message": "Unrecognized key(s) in object: tools, context"},
+    ],
+)
+async def test_unknown_key_forms_about_the_body_drop_the_fields(api, body):
+    api.mint_responses = [(400, body), (201, None)]
+    await mint_device_conversation(api.base_url, API_KEY, AGENT, tools=TOOLS, context="x")
+    second = [c.body for c in api.calls if c.step == "mint"][1]
+    assert "tools" not in second and "context" not in second
+
+
+async def test_an_unknown_key_error_that_is_not_a_400_is_a_real_refusal(api):
+    api.mint_responses = [(422, {"message": "Unrecognized key(s) in object: 'tools'"})]
+    with pytest.raises(RoarkApiError):
+        await mint_device_conversation(api.base_url, API_KEY, AGENT, tools=TOOLS)
+    assert api.count("mint") == 1
 
 
 async def test_a_connect_refusing_everything_goes_with_no_body(api):

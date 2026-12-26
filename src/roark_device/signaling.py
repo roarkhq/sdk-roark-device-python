@@ -133,45 +133,59 @@ class DeviceSession:
 
 # A strict (Zod) API's error for a top-level key it does not know. A path before it ("tools.0:")
 # means a key inside a value, which is a real refusal.
-_UNRECOGNIZED_KEYS = re.compile(r"^\s*unrecognized keys?(?:\(s\))? in object:\s*(.+)$", re.I)
-# The same error as a detail: "<field>: unrecognized ...".
-_UNRECOGNIZED_DETAIL = re.compile(r"^\s*([A-Za-z_][\w]*)\s*:\s*unrecognized\b", re.I)
+_UNRECOGNIZED_KEYS = re.compile(r"^\s*unrecognized keys?(?:\(s\))? in object:\s*(.+?)\s*$", re.I)
+# The same error as a bare detail string, and nothing else: "<field>: unrecognized [key]".
+_UNRECOGNIZED_DETAIL = re.compile(r"^\s*([A-Za-z_]\w*)\s*:\s*unrecognized(?: key)?\s*$", re.I)
+_QUOTED = re.compile(r"'([^']+)'|\"([^\"]+)\"|`([^`]+)`")
 
 
-def _error_texts(value: Any) -> list[str]:
-    """Every top-level message in an error body. A ``{path, message}`` issue with a path is
-    about a key inside a value (``tools.0``), never an unknown top-level key, so it is left out."""
-    if isinstance(value, str):
-        return [value]
-    if isinstance(value, list):
-        return [t for item in value for t in _error_texts(item)]
-    if isinstance(value, dict):
-        message = value.get("message")
-        if value.get("path"):
-            return []
-        texts: list[str] = []
-        if isinstance(message, str):
-            texts.append(message)
-        for key, item in value.items():
-            if key not in ("message", "path"):
-                texts.extend(_error_texts(item))
+def _top_level_texts(error: RoarkApiError) -> list[str]:
+    """The messages of a refusal that speak about the body as a whole.
+
+    That is the error's message, the body's ``message``, and its ``details`` when they are
+    a list of strings or of issues with an empty ``path``. (``api_error_of`` has already
+    unwrapped an ``{"error": {...}}`` body.)
+    Nothing else is read: text under any other key (Zod's ``fieldErrors``, ``format()``
+    trees, ``{"tools.0": ...}``) is about a value inside the body, never an unknown key.
+    """
+    texts = [error.message]
+    body = error.body
+    if not isinstance(body, dict):
         return texts
-    return []
+    if isinstance(body.get("message"), str):
+        texts.append(body["message"])
+    details = body.get("details")
+    for item in details if isinstance(details, list) else []:
+        if isinstance(item, str):
+            texts.append(item)
+        elif (
+            isinstance(item, dict) and not item.get("path") and isinstance(item.get("message"), str)
+        ):
+            texts.append(item["message"])
+    return texts
+
+
+def _listed_keys(listing: str) -> set[str]:
+    """The keys of "'a', 'b'" (quoted, as Zod writes them), or of "a, b" when none is quoted."""
+    quoted = {next(g for g in m.groups() if g) for m in _QUOTED.finditer(listing)}
+    if quoted:
+        return quoted
+    return {k.strip() for k in listing.split(",") if re.fullmatch(r"\s*[A-Za-z_]\w*\s*", k)}
 
 
 def _unrecognized_fields(error: RoarkApiError) -> set[str]:
     """The top-level body keys a 400 says the API does not know (an API from before them).
 
-    Only unknown-key errors count: any other 400 that mentions a field (an invalid value,
-    say) is a real refusal, and the field is not dropped.
+    Only unknown-key errors about the body itself count: any other 400 that mentions a
+    field (an invalid value, a key inside a value) is a real refusal, and nothing is dropped.
     """
     if error.status != 400:
         return set()
     names: set[str] = set()
-    for text in [error.message, *_error_texts(error.body)]:
+    for text in _top_level_texts(error):
         listed = _UNRECOGNIZED_KEYS.match(text)
         if listed:
-            names.update(re.findall(r"['\"`]?([A-Za-z_]\w*)['\"`]?", listed.group(1)))
+            names |= _listed_keys(listed.group(1))
             continue
         detail = _UNRECOGNIZED_DETAIL.match(text)
         if detail:

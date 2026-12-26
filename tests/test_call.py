@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
+from typing import Any
 
 import numpy as np
 import pytest
@@ -264,19 +266,148 @@ def test_stop_phrase_matching(text, hit):
     assert matches_stop_phrase(text, ["goodbye", "stop listening"]) is hit
 
 
-async def test_the_mic_track_paces_48k_frames():
+class FakeClock:
+    """Time that moves only when the track sleeps; scheduled pushes land at their time."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+        self._events: list[tuple[float, int, Any]] = []
+
+    def __call__(self) -> float:
+        return self.now
+
+    def at(self, t: float, fn: Any) -> None:
+        self._events.append((t, len(self._events), fn))
+        self._events.sort(key=lambda e: (e[0], e[1]))
+
+    def run_due(self) -> None:
+        while self._events and self._events[0][0] <= self.now + 1e-9:
+            _, _, fn = self._events.pop(0)
+            fn()
+
+    async def sleep(self, secs: float) -> None:
+        target = self.now + max(secs, 0.0)
+        while self._events and self._events[0][0] <= target + 1e-9:
+            t, _, fn = self._events.pop(0)
+            self.now = max(self.now, t)
+            fn()
+        self.now = target
+        await asyncio.sleep(0)
+
+
+def fake_mic_track() -> tuple[Any, FakeClock]:
     from roark_device.call import _mic_track_class
 
-    track = _mic_track_class()()
-    track.push(tone(0.02))
-    track.push(tone(0.02))
-    loop = asyncio.get_running_loop()
-    start = loop.time()
+    clock = FakeClock()
+    return _mic_track_class()(clock=clock, sleep=clock.sleep), clock
+
+
+def depth(track: Any) -> float:
+    """Audio the track holds, in 20 ms frames."""
+    return len(track._queue) + track._pending.size / 960
+
+
+def bursts(
+    clock: FakeClock,
+    track: Any,
+    frames: list,
+    *,
+    every: float = 0.128,
+    per: float = 6.4,
+    late: dict[int, float] | None = None,
+) -> None:
+    """Deliver frames as a block-based microphone does: `per` frames every `every` seconds."""
+    late = late or {}
+    sent, k, last = 0, 0, 0.0
+    while sent < len(frames):
+        upto = min(len(frames), int(per * (k + 1)))
+        block = frames[sent:upto]
+        # In order, as a pipe delivers them: a late block holds up the ones behind it.
+        last = max(last, every * k + late.get(k, 0.0))
+        clock.at(last, lambda b=block: [track.push(f) for f in b])
+        sent, k = upto, k + 1
+
+
+async def test_the_mic_track_paces_48k_frames():
+    track, clock = fake_mic_track()
+    for _ in range(6):  # one more than is read: the resampler starts a little short
+        track.push(tone(0.02))
     frames = [await track.recv() for _ in range(5)]
-    elapsed = loop.time() - start
     assert all(f.sample_rate == 48_000 and f.samples == 960 for f in frames)
     assert [f.pts for f in frames] == [0, 960, 1920, 2880, 3840]
-    assert 0.06 <= elapsed < 0.2  # real time: 4 waits of 20 ms
+    assert clock.now == pytest.approx(0.08)  # real time: 4 waits of 20 ms
+    track.stop()
+
+
+async def test_the_mic_track_takes_bursts_without_gaps_or_drops():
+    # bedroom-2's ReSpeaker under PipeWire: about 6.4 frames of 20 ms every 128 ms. The old
+    # track (5 frames of room, silence the moment it ran dry) cut ~20% of the speech.
+    track, clock = fake_mic_track()
+    speech = tone(2.0)
+    bursts(clock, track, [speech[i * 320 : (i + 1) * 320] for i in range(100)])
+    clock.run_due()
+    out, most = [], 0.0
+    for _ in range(90):
+        out.append(await track.recv())
+        most = max(most, depth(track))
+    track.stop()
+    pcm = [f.to_ndarray().reshape(-1) for f in out]
+    assert all(np.abs(p).max() > 0 for p in pcm[1:])  # no silent frame mid-speech
+    assert track.dropped == 0 and track.underruns == 0
+    assert most <= 8  # about one block buffered, no more
+
+
+async def test_the_mic_track_catches_up_a_late_block_instead_of_keeping_the_delay():
+    # One block 150 ms late (an xrun, a GC pause; within the 200 ms wait, so no silence):
+    # the delay must be caught up, not kept for the rest of the call.
+    track, clock = fake_mic_track()
+    speech = tone(4.0)
+    bursts(clock, track, [speech[i * 320 : (i + 1) * 320] for i in range(200)], late={8: 0.15})
+    clock.run_due()
+    seen: list[tuple[float, float, int]] = []
+    for _ in range(190):
+        await track.recv()
+        seen.append((clock.now, depth(track), track._behind()))
+    track.stop()
+    before = max(d for t, d, _ in seen if 0.3 <= t < 1.0)
+    after = max(d for t, d, _ in seen if 2.5 <= t < 3.5)
+    assert max(b for t, _, b in seen if 1.0 <= t < 1.5) >= 5  # the late block put it behind
+    assert after <= before + 0.5  # and the delay went away again
+    assert all(b <= 1 for t, _, b in seen if t >= 2.0)  # 6.4-frame blocks: a frame of jitter
+    assert track.dropped == 0 and track.underruns == 0
+
+
+async def test_the_mic_track_sends_silence_200_ms_after_the_microphone_stops():
+    track, clock = fake_mic_track()
+    for _ in range(4):
+        track.push(tone(0.02))
+    out, when = [], []
+    for _ in range(40):
+        out.append(await track.recv())
+        when.append(clock.now)
+    track.stop()
+    loud = [bool(np.abs(f.to_ndarray()).max()) for f in out]
+    n = loud.index(False)
+    assert n >= 3 and not any(loud[n:])
+    assert [f.pts for f in out] == [i * 960 for i in range(40)]
+    # The first silent frame waited 200 ms for audio past its slot...
+    assert when[n] - n * 0.02 == pytest.approx(0.2, abs=0.006)
+    # ...and the track then caught up with its schedule (no delay kept).
+    assert when[-1] == pytest.approx(39 * 0.02)
+    assert track.underruns == 1
+
+
+def test_a_full_mic_buffer_drops_the_oldest_audio_and_warns_once(caplog):
+    from roark_device.call import MIC_BUFFER_FRAMES, _mic_track_class
+
+    clock = FakeClock()
+    track = _mic_track_class()(clock=clock, sleep=clock.sleep)
+    with caplog.at_level("WARNING", logger="roark_device.call"):
+        for i in range(MIC_BUFFER_FRAMES + 5):
+            track.push(np.full(320, i + 1, dtype=np.int16))
+    assert [int(f[0]) for f in track._queue] == list(range(6, MIC_BUFFER_FRAMES + 6))
+    assert track.dropped == 5
+    assert len([r for r in caplog.records if "dropped" in r.getMessage()]) == 1
     track.stop()
 
 
@@ -365,3 +496,49 @@ async def test_peer_left_on_a_real_pipecat_connection_logs_no_error():
         loguru_logger.remove(sink)
     assert call._reason == EndReason.AGENT_ENDED
     assert errors == []
+
+
+async def stall_then_catch_up(
+    track: Any, clock: FakeClock, *, stall: float, frames: int, cost: float = 0.0
+) -> list[float]:
+    """Live 20 ms frames throughout; the consumer stalls, then reads `frames` frames,
+    spending `cost` seconds on each. Returns when each frame went out."""
+    for i in range(int((stall + frames * 0.05 + 2) / 0.02)):
+        clock.at(i * 0.02, lambda: track.push(tone(0.02)))
+    clock.run_due()
+    await track.recv()
+    await clock.sleep(stall)
+    when = []
+    for _ in range(frames):
+        await track.recv()
+        when.append(clock.now)
+        if cost:
+            await clock.sleep(cost)
+    return when
+
+
+async def test_the_mic_track_catches_up_at_4x_real_time():
+    track, clock = fake_mic_track()
+    when = await stall_then_catch_up(track, clock, stall=0.25, frames=10)
+    track.stop()
+    gaps = [b - a for a, b in itertools.pairwise(when[1:])]
+    assert all(g == pytest.approx(0.005) for g in gaps)  # 20 ms / 4, not back to back
+
+
+async def test_a_stall_shorter_than_the_owed_credit_loses_nothing():
+    # 400 ms stalled: 20 frames queued, more than MIC_BUFFER_FRAMES, but all of it is owed.
+    track, clock = fake_mic_track()
+    await stall_then_catch_up(track, clock, stall=0.4, frames=60)
+    track.stop()
+    assert track.dropped == 0 and track._behind() <= 1
+
+
+async def test_a_consumer_slower_than_the_catch_up_cannot_grow_the_delay_without_end():
+    from roark_device.call import MIC_BUFFER_FRAMES
+
+    # 16 ms of work per frame: 4x catch-up cannot be met, so the owed frames only grow.
+    track, clock = fake_mic_track()
+    await stall_then_catch_up(track, clock, stall=0.4, frames=600, cost=0.016)
+    track.stop()
+    assert len(track._queue) <= 2 * MIC_BUFFER_FRAMES + 1
+    assert track.dropped > 0

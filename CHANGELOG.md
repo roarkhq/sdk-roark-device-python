@@ -64,6 +64,20 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   that mentions a field (an invalid value, say) is a real refusal. The log line now
   reads "sending mint without them".
 
+### Fixed
+
+- The call's microphone track no longer cuts speech when the microphone hands audio
+  over in blocks. A PipeWire graph at a 2048-sample quantum delivers 128 ms at once;
+  the track held 100 ms and sent silence the moment it ran dry, so about a fifth of
+  the speech was lost or replaced by 20 to 40 ms gaps. It now holds up to 300 ms
+  (`MIC_BUFFER_FRAMES`; past that the oldest audio is dropped, with a warning at most
+  every 10 s) and, while the microphone is flowing, a frame waits up to 200 ms
+  (`MIC_LATE_SECS`) for late audio. It keeps its 20 ms schedule, and after a late
+  block it sends up to 4x faster than real time (`MIC_CATCH_UP`) until it is back on
+  time, so a hiccup's delay does not stay for the rest of the call. A gap longer than
+  the buffered audio plus 200 ms still goes out as silence, with the audio after it
+  following. Audio still queued when the call ends is not sent.
+
 ## [0.3.0] - 2026-12-26
 
 ### Added

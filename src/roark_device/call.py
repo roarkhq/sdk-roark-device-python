@@ -14,6 +14,7 @@ A call ends at the first of:
 from __future__ import annotations
 
 import asyncio
+import collections
 import contextlib
 import fractions
 import inspect
@@ -50,6 +51,22 @@ logger = logging.getLogger(__name__)
 
 WEBRTC_RATE = 48_000
 _WEBRTC_FRAME = WEBRTC_RATE * 20 // 1000
+# Microphones often hand audio over in blocks, not 20 ms at a time: a PipeWire graph at a
+# 2048-sample quantum delivers 128 ms of 16 kHz audio at once. The outgoing track holds up
+# to this much beyond what it owes its schedule (counting at most this much owed), and
+# drops the oldest past it...
+MIC_BUFFER_FRAMES = 15  # 300 ms
+# ...and, once the microphone is flowing, a frame that is due waits this long for late audio
+# instead of going out as silence. A gap longer than the buffered audio plus this still
+# goes out as silence; the audio after it follows rather than being lost.
+MIC_LATE_SECS = 0.2
+# The track keeps its 20 ms schedule from the first frame. Behind it (after a late block, or
+# a stall), it sends this much faster than real time
+# until it is back on time, so a delay is caught up rather than kept for the rest of the call.
+MIC_CATCH_UP = 4.0
+_FRAME_SECS = 0.02
+_MIC_POLL_SECS = 0.005
+_DROP_WARNING_SECS = 10.0
 
 # The offerer treats a peer without a ping for 3 s as gone; the browser pings every second.
 PING_INTERVAL_SECS = 1.0
@@ -102,23 +119,68 @@ def _mic_track_class() -> type:
     from aiortc.mediastreams import MediaStreamError, MediaStreamTrack
 
     class MicTrack(MediaStreamTrack):
-        """The microphone as the call's outgoing audio, paced at 20 ms frames of 48 kHz."""
+        """The microphone as the call's outgoing audio, paced at 20 ms frames of 48 kHz.
+
+        Takes the microphone in 20 ms frames or in blocks of them (see ``MIC_BUFFER_FRAMES``).
+        ``clock`` and ``sleep`` are there for tests.
+        """
 
         kind = "audio"
 
-        def __init__(self) -> None:
+        def __init__(
+            self,
+            *,
+            clock: Callable[[], float] = time.monotonic,
+            sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
+        ) -> None:
             super().__init__()
-            # About 100 ms of slack; older audio is dropped so latency cannot build up.
-            self._queue: asyncio.Queue[Pcm] = asyncio.Queue(maxsize=5)
+            self._clock = clock
+            self._sleep = sleep
+            self._queue: collections.deque[Pcm] = collections.deque()
             self._up = Resampler(SAMPLE_RATE, WEBRTC_RATE)
             self._pending = np.zeros(0, dtype=np.int16)
             self._start: float | None = None
             self._timestamp = 0
+            # No audio yet, or the microphone stopped: frames go out as silence on time.
+            self._starved = True
+            self._warned_at: float | None = None
+            self.underruns = 0  # times the microphone stopped mid-stream (silence went out)
+            self.dropped = 0  # microphone frames dropped because the buffer was full
+
+        def _behind(self) -> int:
+            """Frames the track owes its schedule."""
+            if self._start is None:
+                return 0
+            due = self._start + self._timestamp / WEBRTC_RATE
+            return max(0, int((self._clock() - due) / _FRAME_SECS))
 
         def push(self, frame: Pcm) -> None:
-            if self._queue.full():
-                self._queue.get_nowait()
-            self._queue.put_nowait(frame)
+            self._queue.append(frame)
+            # Room for what the track owes its schedule, but only so much: a consumer that
+            # cannot keep up even at MIC_CATCH_UP must not let the delay grow without end.
+            cap = MIC_BUFFER_FRAMES + min(self._behind(), MIC_BUFFER_FRAMES)
+            while len(self._queue) > cap:
+                self._queue.popleft()
+                self.dropped += 1
+                now = self._clock()
+                if self._warned_at is None or now - self._warned_at >= _DROP_WARNING_SECS:
+                    self._warned_at = now
+                    logger.warning(
+                        "Microphone audio dropped: more than %d ms queued for the call "
+                        "(%d frames dropped so far)",
+                        MIC_BUFFER_FRAMES * 20,
+                        self.dropped,
+                    )
+
+        async def _late_frame(self) -> bool:
+            """Wait for audio that is due but not here yet; False if the microphone stopped."""
+            waited = 0.0
+            while not self._queue:
+                if waited >= MIC_LATE_SECS:
+                    return False
+                await self._sleep(_MIC_POLL_SECS)
+                waited += _MIC_POLL_SECS
+            return True
 
         async def recv(self) -> Any:
             import av
@@ -126,18 +188,29 @@ def _mic_track_class() -> type:
             if self.readyState != "live":
                 raise MediaStreamError
             if self._start is None:
-                self._start = time.monotonic()
+                self._start = self._clock()
             else:
                 self._timestamp += _WEBRTC_FRAME
-                wait = self._start + self._timestamp / WEBRTC_RATE - time.monotonic()
+                wait = self._start + self._timestamp / WEBRTC_RATE - self._clock()
                 if wait > 0:
-                    await asyncio.sleep(wait)
-            while self._pending.size < _WEBRTC_FRAME and not self._queue.empty():
-                self._pending = np.concatenate((self._pending, self._up(self._queue.get_nowait())))
+                    await self._sleep(wait)
+                elif wait < -_FRAME_SECS:
+                    await self._sleep(_FRAME_SECS / MIC_CATCH_UP)
+            while self._pending.size < _WEBRTC_FRAME:
+                if not self._queue:
+                    if self._starved or not await self._late_frame():
+                        break
+                    continue
+                self._pending = np.concatenate((self._pending, self._up(self._queue.popleft())))
             if self._pending.size >= _WEBRTC_FRAME:
+                self._starved = False
                 data = self._pending[:_WEBRTC_FRAME]
                 self._pending = self._pending[_WEBRTC_FRAME:]
             else:
+                if not self._starved:
+                    self.underruns += 1
+                    logger.debug("Microphone stopped; sending silence")
+                self._starved = True
                 data = np.zeros(_WEBRTC_FRAME, dtype=np.int16)
             frame = av.AudioFrame.from_ndarray(data.reshape(1, -1), format="s16", layout="mono")
             frame.sample_rate = WEBRTC_RATE

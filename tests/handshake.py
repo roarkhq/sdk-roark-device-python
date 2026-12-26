@@ -46,6 +46,8 @@ class FakeRoarkApi:
     # mint: a list of (status, body) to answer in turn; the last one repeats.
     mint_responses: list[tuple[int, Any]] = field(default_factory=list)
     mint_headers: dict[str, str] = field(default_factory=dict)
+    # When set, mint waits for it: a call that stays in CONNECTING until the test releases it.
+    mint_gate: asyncio.Event | None = None
     open_response: tuple[int, Any] | None = None
     connect_response: tuple[int, Any] | None = None
     offer_after_polls: int = 1
@@ -79,6 +81,8 @@ class FakeRoarkApi:
 
     async def mint(self, request: web.Request) -> web.Response:
         await self._record("mint", request)
+        if self.mint_gate is not None:
+            await self.mint_gate.wait()
         if request.match_info["agent_id"] != AGENT:
             return web.json_response(
                 {"type": "not_found", "code": "resource_not_found", "message": "No such agent."},

@@ -136,7 +136,12 @@ device = RoarkDevice(api_key="...", agent_id="...", wake_word=OpenWakeWordEngine
 asyncio.run(device.run())
 ```
 
-`on_event` receives typed agent events (`TranscriptEvent`, `TurnLatencyEvent`, `EndedEvent`, …), mirroring the web SDK. `on_state` receives `idle`, `connecting`, `in_call` and `stopped`, which is handy for an LED. `await device.talk()` runs a single call without a wake word. See [`examples/basic.py`](examples/basic.py).
+`on_event` receives typed agent events (`TranscriptEvent`, `TurnLatencyEvent`, `EndedEvent`, …), mirroring the web SDK. `on_state` receives `idle`, `connecting`, `in_call` and `stopped`, which is handy for an LED. `await device.talk()` runs a single call without a wake word, on its own: don't call it while `run()` is going. Inside `run()`, use these instead:
+
+- `device.trigger()` starts a call as if the wake word had been heard, for a button or a tap on a screen. It counts only while the device is listening (`idle`) and returns whether it was taken. It is safe from any thread.
+- `device.end_call()` ends the call in progress, or the one starting, and keeps listening, with no end tone (`EndReason.ENDED_BY_DEVICE`). `device.stop()` ends any call and leaves `run()`. Call both from the event loop's thread; from another thread use `loop.call_soon_threadsafe(device.end_call)`.
+
+See [`examples/basic.py`](examples/basic.py).
 
 ### Pieces you can swap
 

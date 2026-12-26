@@ -18,6 +18,13 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   `preroll_secs` is a `ConfigError`. Until the pre-roll has gone out, only a bound
   sized from it drops audio (the oldest first); a consumer that cannot keep up with
   the catch-up gets the usual cap after twice the owed frames.
+- `RoarkDevice(warm_session=True)`: while `run()` is idle, a session is minted and
+  opened ahead of the wake word, with the agent not started, so the wake goes
+  straight to starting it with fresh tools and context. That's about a second sooner
+  from a home connection. It holds one of the project's device slots while it waits.
+  It is replaced every 50 minutes, and the old one is ended. If it cannot start, a
+  fresh one is minted. `open_device_session` and `start_device_session` are the two
+  halves of `join_device_session`.
 
 ### Changed
 

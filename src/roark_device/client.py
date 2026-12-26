@@ -29,6 +29,8 @@ import threading
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Any, TypeVar
 
+import aiohttp
+
 from roark_device.audio import earcon
 from roark_device.audio.base import AudioIO
 from roark_device.builtin_tools import builtin_tools
@@ -54,9 +56,12 @@ from roark_device.signaling import (
     DEFAULT_BASE_URL,
     ConnectionFactory,
     DeviceSession,
+    OpenedSession,
     join_device_session,
     mint_device_conversation,
     new_http_client,
+    open_device_session,
+    start_device_session,
 )
 from roark_device.tools import MAX_DEVICE_TOOLS, MAX_SESSION_TOOLS, ToolRegistry
 from roark_device.wakeword.base import WakeWordEngine
@@ -69,6 +74,11 @@ F = TypeVar("F", bound=Callable[..., Any])
 ContextSource = str | Callable[[], str | Awaitable[str | None] | None]
 # How long the context function may take before the call goes ahead without it.
 CONTEXT_TIMEOUT_SECS = 3.0
+# A session opened ahead of the wake (warm_session) is replaced before its session token's
+# hour is up; the replaced one is ended so it gives its device slot back.
+WARM_SESSION_MAX_AGE_SECS = 50 * 60.0
+# After a failed attempt to open one ahead, try again this much later (the wake mints anyway).
+WARM_SESSION_RETRY_SECS = 60.0
 
 
 class DeviceState(enum.StrEnum):
@@ -124,6 +134,7 @@ class RoarkDevice:
         session_tools: bool = False,
         context: ContextSource | None = None,
         preroll_secs: float = PREROLL_MAX_SECS,
+        warm_session: bool = False,
     ) -> None:
         if not api_key:
             raise ConfigError("api_key is required")
@@ -150,6 +161,14 @@ class RoarkDevice:
         if not math.isfinite(preroll_secs) or preroll_secs < 0:
             raise ConfigError(f"preroll_secs must be 0 or more seconds, not {preroll_secs!r}")
         self.preroll_secs = preroll_secs
+
+        # While run() is idle, keep a session minted and opened (the agent not started), so
+        # the wake word goes straight to starting it: about a second sooner from a home
+        # connection. It holds one of the project's device slots while it waits.
+        self.warm_session = warm_session
+        self._warm: OpenedSession | None = None
+        self._warm_task: asyncio.Task[None] | None = None
+        self._background: set[asyncio.Task[None]] = set()
         self.connect_attempts = max(1, connect_attempts)
         self.backoff = backoff or Backoff()
         self.on_event = on_event
@@ -266,9 +285,33 @@ class RoarkDevice:
         return None
 
     async def connect(self) -> DeviceSession:
-        """Mint a device conversation and join it. One attempt; raises on failure."""
+        """Mint a device conversation and join it. One attempt; raises on failure.
+
+        With ``warm_session``, the session opened ahead of the wake is started instead,
+        with fresh tools and context; if it cannot start, a fresh one is minted.
+        """
         tools = self.registry.session_entries() if self.session_tools else None
         context = await self._context_text()
+        warm = self._take_warm()
+        if warm is not None:
+            try:
+                session = await start_device_session(
+                    warm, connection_factory=self._connection_factory, tools=tools, context=context
+                )
+            except (RoarkApiError, SessionJoinError) as e:
+                logger.warning(
+                    "The session opened ahead of the wake could not start (%s); "
+                    "starting a fresh one",
+                    describe(e),
+                )
+            else:
+                logger.info(
+                    "Started session %s, opened %.0f s ahead of the wake",
+                    session.session_id,
+                    warm.age_secs,
+                )
+                session.conversation_id = warm.conversation_id or session.session_id
+                return session
         # One client for the mint and the session: one TLS handshake per call, not two.
         http = new_http_client()
         try:
@@ -296,6 +339,82 @@ class RoarkDevice:
         )
         session.conversation_id = conversation.id or session.session_id
         return session
+
+    async def open_ahead(self) -> OpenedSession:
+        """Mint a conversation and open its session, without starting the agent."""
+        tools = self.registry.session_entries() if self.session_tools else None
+        context = await self._context_text()
+        http = new_http_client()
+        try:
+            conversation = await mint_device_conversation(
+                self.base_url,
+                self.api_key,
+                self.agent_id,
+                timezone=detect_timezone(self.timezone),
+                utc_offset_minutes=utc_offset_minutes(),
+                tools=tools,
+                context=context,
+                http=http,
+            )
+        except BaseException:
+            await http.close()
+            raise
+        opened = await open_device_session(self.base_url, conversation.client_token, http=http)
+        opened.conversation_id = conversation.id or opened.session_id
+        return opened
+
+    def _take_warm(self) -> OpenedSession | None:
+        """The session opened ahead, if there is a fresh one; it is the caller's now."""
+        if self._warm_task is not None:
+            self._warm_task.cancel()
+            self._warm_task = None
+        warm, self._warm = self._warm, None
+        if warm is None:
+            return None
+        if warm.age_secs >= WARM_SESSION_MAX_AGE_SECS:
+            self._end_in_background(warm)
+            return None
+        return warm
+
+    def _end_in_background(self, session: OpenedSession) -> None:
+        task = asyncio.create_task(session.end(), name="roark-warm-end")
+        self._background.add(task)
+        task.add_done_callback(self._background.discard)
+
+    def _keep_warm(self) -> None:
+        """While idle: have a session opened ahead of the wake (warm_session)."""
+        if not self.warm_session or (self._warm_task is not None and not self._warm_task.done()):
+            return
+        self._warm_task = asyncio.create_task(self._warm_loop(), name="roark-warm")
+
+    async def _warm_loop(self) -> None:
+        while not self._stopping.is_set():
+            if self._warm is not None and self._warm.age_secs >= WARM_SESSION_MAX_AGE_SECS:
+                stale, self._warm = self._warm, None
+                self._end_in_background(stale)
+            if self._warm is None:
+                try:
+                    self._warm = await self.open_ahead()
+                except (RoarkApiError, SessionJoinError, aiohttp.ClientError, OSError) as e:
+                    logger.warning(
+                        "Could not open a session ahead of the wake (%s); trying again in %.0f s",
+                        describe(e) if isinstance(e, RoarkApiError | SessionJoinError) else e,
+                        WARM_SESSION_RETRY_SECS,
+                    )
+                    await asyncio.sleep(WARM_SESSION_RETRY_SECS)
+                    continue
+                logger.info("Session %s open, ready for the wake word", self._warm.session_id)
+            await asyncio.sleep(max(0.05, WARM_SESSION_MAX_AGE_SECS - self._warm.age_secs))
+
+    async def _drop_warm(self) -> None:
+        if self._warm_task is not None:
+            self._warm_task.cancel()
+            with contextlib.suppress(BaseException):
+                await self._warm_task
+            self._warm_task = None
+        warm, self._warm = self._warm, None
+        if warm is not None:
+            await warm.end()
 
     def conversation_url(self, conversation_id: str | None) -> str | None:
         """The conversation's transcript in the Roark app, or None when the app is not known."""
@@ -457,6 +576,7 @@ class RoarkDevice:
                 # must count, and nothing from before (the last call) may.
                 self._trigger.clear()
                 await self._set_state(DeviceState.IDLE)
+                self._keep_warm()
                 source = await self._wait_for_wake(audio, engine)
                 if source is None:
                     break
@@ -486,6 +606,7 @@ class RoarkDevice:
             return None
         finally:
             self._running = False
+            await self._drop_warm()
             await self._set_state(DeviceState.STOPPED)
             with contextlib.suppress(Exception):
                 await audio.stop()

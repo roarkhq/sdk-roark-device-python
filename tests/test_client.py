@@ -7,6 +7,7 @@ fake, so this is the whole device path minus real media and real hardware.
 from __future__ import annotations
 
 import asyncio
+import itertools
 import random
 
 import numpy as np
@@ -463,3 +464,88 @@ async def test_the_offer_poll_asks_for_a_long_poll(api):
     assert offer_polls and polls[0].query == {"waitMs": "8000"}
     # Without the parameter (an API from before it) the loop still found the offer.
     assert api.count("answer") == 1
+
+
+# --- a session opened ahead of the wake (warm_session) ---------------------------------------
+
+
+async def run_warm(api, **kwargs):
+    states: list[DeviceState] = []
+    device = make_device(api, warm_session=True, on_state=states.append, **kwargs)
+    ptt = PushToTalk()
+    device._wake_word = ptt
+    runner = asyncio.create_task(device.run())
+    await wait_until(lambda: api.count("open") == 1 and device._warm is not None)
+    return device, ptt, runner
+
+
+async def test_with_a_warm_session_the_wake_goes_straight_to_starting_the_agent(api):
+    contexts = itertools.chain(["snapshot at 09:00"], itertools.repeat("snapshot at the wake"))
+    device, ptt, runner = await run_warm(api, context=lambda: next(contexts))
+    assert api.steps() == ["mint", "open"]  # ready, and the agent not started
+    before = len(api.calls)
+    ptt.press()
+    await wait_until(lambda: api.ended >= 1)
+    at_wake = api.steps()[before:]
+    # Straight to starting the agent (the first poll can land before the connect).
+    assert sorted(at_wake[:2]) == ["connect", "poll"]
+    assert "mint" not in at_wake[: at_wake.index("end")] and "open" not in at_wake[:2]
+    assert api.first("connect").body["context"] == "snapshot at the wake"  # fresh, not the mint's
+    # After the call, the next one is opened ahead again.
+    await wait_until(lambda: api.count("open") == 2 and device._warm is not None)
+    device.stop()
+    await asyncio.wait_for(runner, 5)
+    assert api.ended == 2  # the call's session, and the unused one at stop
+
+
+async def test_a_warm_session_is_replaced_before_its_hour_and_the_old_one_ended(api, monkeypatch):
+    import roark_device.client as client_mod
+
+    monkeypatch.setattr(client_mod, "WARM_SESSION_MAX_AGE_SECS", 0.3)
+    device, _, runner = await run_warm(api)
+    await wait_until(lambda: api.count("open") >= 3)
+    await wait_until(lambda: api.ended >= 2)
+    assert api.count("connect") == 0  # never started: no agent, no billing
+    device.stop()
+    await asyncio.wait_for(runner, 5)
+    assert api.ended == api.count("open")  # every one given back
+
+
+async def test_a_warm_session_that_cannot_start_falls_back_to_a_fresh_one(api):
+    device, ptt, runner = await run_warm(api)
+    api.connect_refusals = [(410, {"code": "session_expired", "message": "gone"})]
+    before = len(api.calls)
+    ptt.press()
+    await wait_until(lambda: api.count("answer") == 1)
+    at_wake = api.steps()[before:]
+    ended = at_wake.index("end")  # the warm one, refused and ended...
+    assert "connect" in at_wake[:ended] and "mint" not in at_wake[:ended]
+    assert at_wake[ended + 1 : ended + 3] == ["mint", "open"]  # ...then a fresh start
+    device.stop()
+    await asyncio.wait_for(runner, 5)
+
+
+async def test_a_failed_warm_open_is_retried(api, monkeypatch):
+    import roark_device.client as client_mod
+
+    monkeypatch.setattr(client_mod, "WARM_SESSION_RETRY_SECS", 0.05)
+    api.mint_responses = [
+        (503, {"code": "service_unavailable", "message": "down"}),
+        (201, None),
+    ]
+    device, _, runner = await run_warm(api)
+    assert api.count("mint") == 2
+    device.stop()
+    await asyncio.wait_for(runner, 5)
+
+
+async def test_without_warm_session_nothing_is_opened_while_idle(api):
+    device = make_device(api)
+    ptt = PushToTalk()
+    device._wake_word = ptt
+    runner = asyncio.create_task(device.run())
+    await wait_until(lambda: device.state == DeviceState.IDLE)
+    await asyncio.sleep(0.2)
+    assert api.calls == []
+    device.stop()
+    await asyncio.wait_for(runner, 5)

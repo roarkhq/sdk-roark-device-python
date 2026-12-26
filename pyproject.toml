@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "roark-device"
-version = "0.2.0"
+version = "0.3.0"
 description = "Run your Roark-hosted voice agent on local hardware such as a Raspberry Pi: wake word, WebRTC, local tools."
 readme = "README.md"
 license = { file = "LICENSE" }

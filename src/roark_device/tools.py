@@ -59,6 +59,24 @@ MAX_DEVICE_TOOLS = 16
 # With session tools (RoarkDevice(session_tools=True)) the device sends its tools with each call
 # instead of having them configured on the agent, and may offer this many.
 MAX_SESSION_TOOLS = 64
+# The most a call's tools may take, as UTF-8 JSON.
+MAX_SESSION_TOOLS_BYTES = 65536
+# Names Roark keeps for its own tools; a session tool may not take one (nor start with handoff_to_).
+RESERVED_TOOL_NAMES = frozenset(
+    {
+        "end_call",
+        "silence",
+        "dtmf",
+        "verbatim",
+        "hold",
+        "check_texts",
+        "end_chat",
+        "stay_silent",
+        "transition_node",
+        "search_knowledge",
+    }
+)
+RESERVED_TOOL_PREFIX = "handoff_to_"
 DEFAULT_TIMEOUT_SECS = 10.0
 # The agent's bounds on a device tool's timeoutMs.
 MIN_TIMEOUT_SECS = 1.0
@@ -126,10 +144,23 @@ class Tool:
         return entry
 
     def session_entry(self) -> dict[str, Any]:
-        """The tool as sent with a call (session tools): ``parameters`` is the full JSON Schema."""
+        """The tool as sent with a call (session tools): ``parameters`` is the full JSON Schema.
+
+        A description past ``MAX_DESCRIPTION_CHARS`` (a ``Tool`` built directly, not through
+        ``ToolRegistry.tool``) is cut, with a warning: Roark refuses the whole call otherwise.
+        """
+        description = self.description
+        if _js_length(description) > MAX_DESCRIPTION_CHARS:
+            logger.warning(
+                "Tool %r: the description is %d characters; Roark takes %d, so the end is cut off",
+                self.name,
+                _js_length(description),
+                MAX_DESCRIPTION_CHARS,
+            )
+            description = _js_cut(description, MAX_DESCRIPTION_CHARS)
         return {
             "name": self.name,
-            "description": self.description,
+            "description": description,
             "parameters": self.parameters,
             "changesData": self.changes_data,
             "timeoutMs": round(self.timeout * 1000),
@@ -243,7 +274,7 @@ class ToolRegistry:
             raise ToolDefinitionError(
                 f"tool {tool_name!r} needs a description: a docstring or description=..."
             )
-        if len(tool_description) > MAX_DESCRIPTION_CHARS:
+        if _js_length(tool_description) > MAX_DESCRIPTION_CHARS:
             raise ToolDefinitionError(
                 f"{tool_name}: the description is {len(tool_description)} characters; "
                 f"the agent takes at most {MAX_DESCRIPTION_CHARS}"
@@ -287,16 +318,42 @@ class ToolRegistry:
 
     def session_entries(self) -> list[dict[str, Any]]:
         """What a call sends with session tools: this registry's tools, then the defaults
-        none of them overrides (the built-ins), at most ``MAX_SESSION_TOOLS`` in all."""
-        tools = [*self._tools.values(), *self.default_tools]
-        if len(tools) > MAX_SESSION_TOOLS:
-            logger.warning(
-                "%d device tools; a call takes at most %d, so %s are left out",
-                len(tools),
-                MAX_SESSION_TOOLS,
-                ", ".join(t.name for t in tools[MAX_SESSION_TOOLS:]),
+        none of them overrides (the built-ins), within Roark's limits.
+
+        Roark refuses the whole call for one bad entry, so an entry it would refuse is
+        left out with a warning instead: a name that is not 1-64 of ``[a-zA-Z0-9_-]`` or
+        is one of Roark's own (``RESERVED_TOOL_NAMES``, ``handoff_to_...``), an empty
+        description, and every tool past ``MAX_SESSION_TOOLS`` or past
+        ``MAX_SESSION_TOOLS_BYTES`` of JSON.
+        """
+        entries: list[dict[str, Any]] = []
+        size = 2  # the list's brackets
+        for tool in [*self._tools.values(), *self.default_tools]:
+            problem = _session_name_problem(tool.name) or (
+                "it has no description" if not tool.description.strip() else None
             )
-        return [t.session_entry() for t in tools[:MAX_SESSION_TOOLS]]
+            if problem:
+                logger.warning("Tool %r is left out of the call: %s", tool.name, problem)
+                continue
+            if len(entries) == MAX_SESSION_TOOLS:
+                logger.warning(
+                    "Tool %r is left out of the call: a call takes at most %d tools",
+                    tool.name,
+                    MAX_SESSION_TOOLS,
+                )
+                continue
+            entry = tool.session_entry()
+            cost = _json_bytes(entry) + (1 if entries else 0)  # and the comma before it
+            if size + cost > MAX_SESSION_TOOLS_BYTES:
+                logger.warning(
+                    "Tool %r is left out of the call: the tools would pass %d bytes",
+                    tool.name,
+                    MAX_SESSION_TOOLS_BYTES,
+                )
+                continue
+            entries.append(entry)
+            size += cost
+        return entries
 
     async def dispatch(self, request: dict[str, Any]) -> dict[str, Any]:
         """Run one ``tool_call_request`` and return its ``tool_call_result``. Never raises."""
@@ -706,3 +763,34 @@ def _parse_docstring(doc: str) -> tuple[str, dict[str, str]]:
     # Paragraphs keep their break; lines inside one join with a space.
     paragraphs = [" ".join(p.split()) for p in re.split(r"\n\s*\n", text) if p.strip()]
     return "\n\n".join(paragraphs), params
+
+
+def _session_name_problem(name: str) -> str | None:
+    if not _NAME.match(name):
+        return "a name is 1 to 64 letters, digits, _ or -"
+    if name in RESERVED_TOOL_NAMES or name.startswith(RESERVED_TOOL_PREFIX):
+        return "Roark keeps that name for its own tools"
+    return None
+
+
+def _js_length(text: str) -> int:
+    """The length Roark measures (JavaScript's: UTF-16 code units)."""
+    return len(text.encode("utf-16-le")) // 2
+
+
+def _js_cut(text: str, limit: int) -> str:
+    """``text`` cut to ``limit`` UTF-16 code units, never inside a character."""
+    out: list[str] = []
+    used = 0
+    for ch in text:
+        width = 2 if ord(ch) > 0xFFFF else 1
+        if used + width > limit:
+            break
+        out.append(ch)
+        used += width
+    return "".join(out)
+
+
+def _json_bytes(value: Any) -> int:
+    """Its size as Roark measures it: UTF-8 of JavaScript's ``JSON.stringify`` (no spaces)."""
+    return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))

@@ -200,7 +200,7 @@ During a call the agent sends `tool_call_request` on the data channel and the de
 
 ### Session tools and context
 
-An agent set to take its device tools from the device (`deviceToolSource: DEVICE`) needs no tool entries in Roark: with `RoarkDevice(session_tools=True)` the device sends its tools with each call. That allows up to 64 tools instead of 16, each with its full JSON Schema (arrays, objects, integers and enums included). The built-ins your tools leave in place go too.
+An agent set to take its device tools from the device (`deviceToolSource: DEVICE`) needs no tool entries in Roark: with `RoarkDevice(session_tools=True)` the device sends its tools with each call. That allows up to 64 tools instead of 16, each with its full JSON Schema (arrays, objects, integers and enums included). The built-ins your tools leave in place go too. Roark refuses a call outright if any one tool breaks its limits, so the device sends only tools that fit. Descriptions are cut to 1,024 characters. Tools with a reserved name (such as `end_call` or `handoff_to_...`) or no description are left out, along with every tool past 64 tools or 64 KB of JSON. Each change is logged as a warning.
 
 `RoarkDevice(context=...)` adds text to the agent's prompt for each call, such as a snapshot of the home. Pass a string, or a function that the device calls at each call so the text is fresh. An async function runs on the event loop, and a plain function runs in a worker thread so a blocking fetch does not stall audio. Either gets 3 s (`CONTEXT_TIMEOUT_SECS`). Up to 8 KB is sent, and anything longer is cut with a warning. If the function raises, runs out of time or returns something other than a string, the call goes ahead without context and the log says why.
 

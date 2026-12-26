@@ -8,6 +8,12 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- Session tools follow Roark's limits, so one bad tool can't make Roark refuse
+  the whole call. A description over 1024 characters (counted as JavaScript does)
+  is cut, with a warning. A tool with a name Roark refuses, a reserved name
+  (`RESERVED_TOOL_NAMES`, `handoff_to_...`) or no description is left out, with a
+  warning. So is every tool past 64, or past 65,536 bytes of JSON
+  (`MAX_SESSION_TOOLS_BYTES`).
 - `TurnStateEvent` (`turn_state` on the data channel): `user_speaking`,
   `bot_speaking`, `thinking` or `idle`, sent on each change, plus `interrupted` when
   the user cuts the agent off (cascade agents only), after which the device should

@@ -8,12 +8,16 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
-- `RoarkDevice.end_call()` ends the call in progress and keeps `run()` going: the
-  device goes back to listening for the wake word, with no end tone. Until now the
-  only way to end a call from outside was `stop()`, which also leaves `run()`.
+- `RoarkDevice.end_call()` ends the call in progress, or the one still starting
+  (minting, joining, retrying: it ends as soon as it is up), and keeps `run()`
+  going. The device goes back to listening for the wake word, with no end tone.
+  The call ends as the new `EndReason.ENDED_BY_DEVICE`, so `on_call_ended` can tell
+  it from `stop()`. Until now the only way to end a call from outside was `stop()`,
+  which also leaves `run()`. Call it from the event loop's thread.
 - `RoarkDevice.trigger()` starts a call as if the wake word had been heard, for a
-  button or a tap on a screen next to a wake word. It counts only while `run()` is
-  listening; a trigger during a call is dropped.
+  button or a tap on a screen. It counts only while `run()` is listening and returns
+  whether it was taken; a trigger during a call is dropped. It is safe from any
+  thread. The log says `Triggered` rather than `Wake word (...)`.
 
 ## [0.3.0] - 2026-12-26
 

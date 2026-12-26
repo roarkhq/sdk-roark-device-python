@@ -23,6 +23,7 @@ import dataclasses
 import enum
 import logging
 import random
+import threading
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Any, TypeVar
 
@@ -137,7 +138,9 @@ class RoarkDevice:
         self.state = DeviceState.STOPPED
         self._running = False
         self._stopping = asyncio.Event()
-        self._trigger = asyncio.Event()
+        # A threading.Event: trigger() may come from another thread (a GPIO or UI callback).
+        self._trigger = threading.Event()
+        self._end_requested = False
         self._call: Call | None = None
 
     @classmethod
@@ -251,6 +254,7 @@ class RoarkDevice:
         return await self._talk(audio)
 
     async def _talk(self, audio: AudioIO) -> CallResult:
+        self._end_requested = False
         await self._set_state(DeviceState.CONNECTING)
         session = await self.connect_with_retry()
         try:
@@ -267,6 +271,9 @@ class RoarkDevice:
             )
             if self._stopping.is_set():
                 self._call.stop()
+            elif self._end_requested:
+                # end_call() while the call was still starting: it ends as soon as it exists.
+                self._call.stop(EndReason.ENDED_BY_DEVICE)
             await self._notify(self.on_call_started, session)
             result = await self._call.run()
         finally:
@@ -289,33 +296,49 @@ class RoarkDevice:
     # --- the loop -------------------------------------------------------------------------------
 
     def stop(self) -> None:
-        """End any call and leave ``run``."""
+        """End any call and leave ``run``.
+
+        Call it from the event loop's thread. From another thread, use
+        ``loop.call_soon_threadsafe(device.stop)``.
+        """
         self._stopping.set()
         if self._call is not None:
             self._call.stop()
 
     def end_call(self) -> bool:
-        """End the call in progress, if there is one, and keep ``run`` going.
+        """End the call in progress, or the one starting, and keep ``run`` going.
 
         The run loop goes back to listening for the wake word, as after any other
-        call, but plays no end tone (the call ends as ``EndReason.STOPPED``). For a
-        stop button, or a device that ends calls on its own clock. Returns whether
-        there was a call to end.
-        """
-        if self._call is None:
-            return False
-        self._call.stop()
-        return True
+        call, but plays no end tone. The call ends as ``EndReason.ENDED_BY_DEVICE``,
+        so ``on_call_ended`` can tell it from ``stop()``. A call that is still
+        starting (minting, joining, retrying) ends as soon as it is up. For a stop
+        button, or a device that ends calls on its own clock. Returns whether there
+        was a call to end.
 
-    def trigger(self) -> None:
+        Call it from the event loop's thread. From another thread, use
+        ``loop.call_soon_threadsafe(device.end_call)``.
+        """
+        if self._call is not None:
+            self._call.stop(EndReason.ENDED_BY_DEVICE)
+            return True
+        if self.state == DeviceState.CONNECTING:
+            self._end_requested = True
+            return True
+        return False
+
+    def trigger(self) -> bool:
         """Start a call as if the wake word had been heard: a button, a tap on a screen.
 
-        It counts only while ``run`` is listening for the wake word. A trigger during
-        a call, or while one starts, is dropped, so a tap mid-call does not start a
-        second call when the first one ends.
+        It counts only while ``run`` is listening for the wake word (``idle``) and
+        returns whether it was taken. A trigger at any other time (``run`` not
+        going, a call starting or in progress, its end tone playing) is dropped and
+        returns False, so a tap mid-call does not start a second call when the first
+        one ends. Safe to call from any thread. The wake tone plays as for a wake word.
         """
-        if self._running and self.state == DeviceState.IDLE:
-            self._trigger.set()
+        if not (self._running and self.state == DeviceState.IDLE):
+            return False
+        self._trigger.set()
+        return True
 
     async def run(self, *, once: bool = False) -> CallResult | None:
         """Listen for the wake word and hold calls until ``stop()``.
@@ -333,10 +356,17 @@ class RoarkDevice:
         await audio.start()
         try:
             while not self._stopping.is_set():
+                # Before idle is announced: a trigger the on_state callback sends for idle
+                # must count, and nothing from before (the last call) may.
+                self._trigger.clear()
                 await self._set_state(DeviceState.IDLE)
-                if not await self._wait_for_wake(audio, engine):
+                source = await self._wait_for_wake(audio, engine)
+                if source is None:
                     break
-                logger.info("Wake word (%s)", engine.name)
+                if source == "wake":
+                    logger.info("Wake word (%s)", engine.name)
+                else:
+                    logger.info("Triggered")
                 self._earcon(audio, earcon.wake)
                 try:
                     result = await self.talk(audio)
@@ -349,7 +379,7 @@ class RoarkDevice:
                         raise
                     logger.error(describe(e))
                     continue
-                if result.reason != EndReason.STOPPED:
+                if result.reason not in (EndReason.STOPPED, EndReason.ENDED_BY_DEVICE):
                     self._earcon(audio, earcon.end)
                 # Let the tone play out before listening again, and drop what was heard meanwhile.
                 await self._wait_for_playback(audio)
@@ -379,19 +409,21 @@ class RoarkDevice:
         except Exception:
             logger.exception("callback failed")
 
-    async def _wait_for_wake(self, audio: AudioIO, engine: WakeWordEngine) -> bool:
+    async def _wait_for_wake(self, audio: AudioIO, engine: WakeWordEngine) -> str | None:
+        """Wait for the wake word ("wake") or a trigger() ("trigger"); None when stopped.
+
+        A trigger is seen at the next microphone frame (20 ms).
+        """
         engine.reset()
         audio.drain_input()
-        self._trigger.clear()
         while not self._stopping.is_set():
             frame = await audio.read()
             if self._trigger.is_set():
                 self._trigger.clear()
-                logger.info("Triggered")
-                return True
+                return "trigger"
             if engine.feed(frame):
-                return True
-        return False
+                return "wake"
+        return None
 
     # --- helpers --------------------------------------------------------------------------------
 

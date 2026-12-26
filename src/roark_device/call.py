@@ -72,6 +72,8 @@ class EndReason:
     CONNECTION_LOST = "connection_lost"
     CONNECT_TIMEOUT = "connect_timeout"
     STOPPED = "stopped"
+    # RoarkDevice.end_call(): the device ended the call and keeps listening (no end tone).
+    ENDED_BY_DEVICE = "ended_by_device"
     ERROR = "error"
 
 

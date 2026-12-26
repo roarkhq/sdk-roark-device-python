@@ -267,7 +267,7 @@ async def test_end_call_ends_the_call_and_keeps_listening(api):
     assert device.end_call() is True
     await wait_until(lambda: api.ended == 1 and device.state == DeviceState.IDLE)
     assert not runner.done()
-    assert ended[0].reason == EndReason.STOPPED
+    assert ended[0].reason == EndReason.ENDED_BY_DEVICE
     # No end tone for a call ended this way.
     played = device._audio.played  # type: ignore[union-attr]
     assert np.array_equal(played[0], earcon.wake())
@@ -277,17 +277,45 @@ async def test_end_call_ends_the_call_and_keeps_listening(api):
     assert states[-2:] == [DeviceState.IDLE, DeviceState.STOPPED]
 
 
+async def test_end_call_while_the_call_is_starting_ends_it_once_it_is_up(api):
+    api.mint_gate = asyncio.Event()
+    ended = []
+    device = make_device(api, HoldingConnection, on_call_ended=ended.append)
+    ptt = PushToTalk()
+    device._wake_word = ptt
+    runner = asyncio.create_task(device.run())
+
+    await wait_until(lambda: device.state == DeviceState.IDLE)
+    ptt.press()
+    await wait_until(lambda: device.state == DeviceState.CONNECTING and api.count("mint") == 1)
+    assert device.end_call() is True
+    api.mint_gate.set()
+    await wait_until(lambda: api.ended == 1 and device.state == DeviceState.IDLE)
+    assert ended[0].reason == EndReason.ENDED_BY_DEVICE
+    assert not runner.done()  # still listening
+    # The request was for that call only: the next one runs normally.
+    ptt.press()
+    await wait_until(lambda: device.state == DeviceState.IN_CALL and device._call is not None)
+    await asyncio.sleep(0.3)
+    assert device.state == DeviceState.IN_CALL
+    device.stop()
+    await asyncio.wait_for(runner, 5)
+
+
 async def test_trigger_starts_a_call_without_the_wake_word(api):
     device = make_device(api)
     device._wake_word = PushToTalk()  # never pressed
-    device.trigger()  # not running yet: dropped
+    assert device.trigger() is False  # run() not going: dropped
     runner = asyncio.create_task(device.run())
 
     await wait_until(lambda: device.state == DeviceState.IDLE)
     await asyncio.sleep(0.1)
-    assert api.ended == 0
-    device.trigger()
+    assert api.ended == 0  # the early trigger did not count
+    assert device.trigger() is True
     await wait_until(lambda: api.ended == 1 and device.state == DeviceState.IDLE)
+    # The wake tone plays for a trigger as for a wake word.
+    played = device._audio.played  # type: ignore[union-attr]
+    assert np.array_equal(played[0], earcon.wake())
     device.stop()
     await asyncio.wait_for(runner, 5)
 
@@ -301,10 +329,48 @@ async def test_a_trigger_during_a_call_is_dropped(api):
     await wait_until(lambda: device.state == DeviceState.IDLE)
     ptt.press()
     await wait_until(lambda: device.state == DeviceState.IN_CALL and device._call is not None)
-    device.trigger()
+    assert device.trigger() is False
     device.end_call()
     await wait_until(lambda: api.ended == 1 and device.state == DeviceState.IDLE)
     await asyncio.sleep(0.2)
     assert api.ended == 1 and device.state == DeviceState.IDLE  # no second call
+    device.stop()
+    await asyncio.wait_for(runner, 5)
+
+
+async def test_a_trigger_sent_when_idle_is_announced_counts(api):
+    """A UI that reacts to idle by triggering (on_state) must not lose the trigger."""
+    holder: list[RoarkDevice] = []
+    taken: list[bool] = []
+
+    def on_state(state):
+        if state == DeviceState.IDLE and not taken:
+            taken.append(holder[0].trigger())
+
+    device = make_device(api, on_state=on_state)
+    holder.append(device)
+    device._wake_word = PushToTalk()  # never pressed
+    runner = asyncio.create_task(device.run())
+
+    await wait_until(lambda: api.ended == 1)
+    assert taken == [True]
+    device.stop()
+    await asyncio.wait_for(runner, 5)
+
+
+async def test_trigger_from_another_thread(api):
+    import threading
+
+    device = make_device(api)
+    device._wake_word = PushToTalk()
+    runner = asyncio.create_task(device.run())
+
+    await wait_until(lambda: device.state == DeviceState.IDLE)
+    result: list[bool] = []
+    t = threading.Thread(target=lambda: result.append(device.trigger()))
+    t.start()
+    t.join()
+    assert result == [True]
+    await wait_until(lambda: api.ended == 1)
     device.stop()
     await asyncio.wait_for(runner, 5)

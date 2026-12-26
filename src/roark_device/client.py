@@ -23,6 +23,7 @@ import dataclasses
 import enum
 import inspect
 import logging
+import math
 import random
 import threading
 from collections.abc import Awaitable, Callable, Sequence
@@ -31,7 +32,14 @@ from typing import Any, TypeVar
 from roark_device.audio import earcon
 from roark_device.audio.base import AudioIO
 from roark_device.builtin_tools import builtin_tools
-from roark_device.call import Call, CallResult, EndReason, EventCallback
+from roark_device.call import (
+    PREROLL_MAX_SECS,
+    Call,
+    CallResult,
+    EndReason,
+    EventCallback,
+    SpeechBuffer,
+)
 from roark_device.config import DEFAULT_STOP_PHRASES, DeviceConfig
 from roark_device.errors import (
     ConfigError,
@@ -114,6 +122,7 @@ class RoarkDevice:
         timezone: str | None = None,
         session_tools: bool = False,
         context: ContextSource | None = None,
+        preroll_secs: float = PREROLL_MAX_SECS,
     ) -> None:
         if not api_key:
             raise ConfigError("api_key is required")
@@ -135,6 +144,11 @@ class RoarkDevice:
         self.silence_timeout_secs = silence_timeout_secs
         self.max_call_secs = max_call_secs
         self.stop_phrases = list(stop_phrases)
+        # What is said from the wake word until the call connects goes out first, up to
+        # this much (0: dropped, as before 0.4).
+        if not math.isfinite(preroll_secs) or preroll_secs < 0:
+            raise ConfigError(f"preroll_secs must be 0 or more seconds, not {preroll_secs!r}")
+        self.preroll_secs = preroll_secs
         self.connect_attempts = max(1, connect_attempts)
         self.backoff = backoff or Backoff()
         self.on_event = on_event
@@ -316,7 +330,16 @@ class RoarkDevice:
     async def _talk(self, audio: AudioIO) -> CallResult:
         self._end_requested = False
         await self._set_state(DeviceState.CONNECTING)
-        session = await self.connect_with_retry()
+        preroll = None
+        if self.preroll_secs > 0:
+            preroll = SpeechBuffer(audio, self.preroll_secs, half_duplex=self.half_duplex)
+            preroll.start()
+        try:
+            session = await self.connect_with_retry()
+        except BaseException:
+            if preroll is not None:
+                await preroll.take()
+            raise
         try:
             await self._set_state(DeviceState.IN_CALL)
             self._call = Call(
@@ -328,6 +351,7 @@ class RoarkDevice:
                 silence_timeout_secs=self.silence_timeout_secs,
                 max_call_secs=self.max_call_secs,
                 stop_phrases=self.stop_phrases,
+                preroll=preroll,
             )
             if self._stopping.is_set():
                 self._call.stop()
@@ -338,6 +362,8 @@ class RoarkDevice:
             result = await self._call.run()
         finally:
             self._call = None
+            if preroll is not None:
+                await preroll.take()  # the call ended before its audio was up
             await session.end()
         result = dataclasses.replace(
             result,

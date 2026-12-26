@@ -330,8 +330,9 @@ def bursts(
 
 async def test_the_mic_track_paces_48k_frames():
     track, clock = fake_mic_track()
-    for _ in range(6):  # one more than is read: the resampler starts a little short
-        track.push(tone(0.02))
+    for i in range(7):  # one more than is read: the resampler starts a little short
+        clock.at(i * 0.02, lambda: track.push(tone(0.02)))
+    clock.run_due()
     frames = [await track.recv() for _ in range(5)]
     assert all(f.sample_rate == 48_000 and f.samples == 960 for f in frames)
     assert [f.pts for f in frames] == [0, 960, 1920, 2880, 3840]
@@ -362,6 +363,7 @@ async def test_the_mic_track_catches_up_a_late_block_instead_of_keeping_the_dela
     # the delay must be caught up, not kept for the rest of the call.
     track, clock = fake_mic_track()
     speech = tone(4.0)
+    await track.recv()  # WebRTC is already asking for audio
     bursts(clock, track, [speech[i * 320 : (i + 1) * 320] for i in range(200)], late={8: 0.15})
     clock.run_due()
     seen: list[tuple[float, float, int]] = []
@@ -379,16 +381,18 @@ async def test_the_mic_track_catches_up_a_late_block_instead_of_keeping_the_dela
 
 async def test_the_mic_track_sends_silence_200_ms_after_the_microphone_stops():
     track, clock = fake_mic_track()
-    for _ in range(4):
-        track.push(tone(0.02))
+    for i in range(4):
+        clock.at(i * 0.02, lambda: track.push(tone(0.02)))
+    clock.run_due()
     out, when = [], []
     for _ in range(40):
         out.append(await track.recv())
         when.append(clock.now)
     track.stop()
     loud = [bool(np.abs(f.to_ndarray()).max()) for f in out]
-    n = loud.index(False)
-    assert n >= 3 and not any(loud[n:])
+    first = loud.index(True)  # the resampler may start a frame short
+    n = loud.index(False, first)
+    assert first <= 1 and n - first >= 2 and not any(loud[n:])
     assert [f.pts for f in out] == [i * 960 for i in range(40)]
     # The first silent frame waited 200 ms for audio past its slot...
     assert when[n] - n * 0.02 == pytest.approx(0.2, abs=0.006)
@@ -397,11 +401,12 @@ async def test_the_mic_track_sends_silence_200_ms_after_the_microphone_stops():
     assert track.underruns == 1
 
 
-def test_a_full_mic_buffer_drops_the_oldest_audio_and_warns_once(caplog):
+async def test_a_full_mic_buffer_drops_the_oldest_audio_and_warns_once(caplog):
     from roark_device.call import MIC_BUFFER_FRAMES, _mic_track_class
 
     clock = FakeClock()
     track = _mic_track_class()(clock=clock, sleep=clock.sleep)
+    await track.recv()  # sending: from here a full buffer drops
     with caplog.at_level("WARNING", logger="roark_device.call"):
         for i in range(MIC_BUFFER_FRAMES + 5):
             track.push(np.full(320, i + 1, dtype=np.int16))
@@ -542,3 +547,256 @@ async def test_a_consumer_slower_than_the_catch_up_cannot_grow_the_delay_without
     track.stop()
     assert len(track._queue) <= 2 * MIC_BUFFER_FRAMES + 1
     assert track.dropped > 0
+
+
+def test_trim_preroll_keeps_200_ms_before_the_first_speech():
+    from roark_device.call import trim_preroll
+
+    quiet, loud = np.zeros(320, dtype=np.int16), np.full(320, 5000, dtype=np.int16)
+    assert trim_preroll([quiet] * 50) == []
+    frames = [quiet] * 30 + [loud] * 5 + [quiet] * 5
+    kept = trim_preroll(frames)
+    assert len(kept) == 10 + 5 + 5 and kept[10] is loud
+    assert trim_preroll([loud] + [quiet] * 3) == [loud] + [quiet] * 3
+
+
+async def test_preloaded_audio_goes_out_first_at_4x_then_the_track_is_on_time():
+    from roark_device.call import MIC_CATCH_UP
+
+    track, clock = fake_mic_track()
+    before = [np.full(320, 3000, dtype=np.int16)] * 200  # 4 s said while the call connected
+    track.preload(before)
+    live = [np.full(320, -3000, dtype=np.int16)] * 300  # then speech as it is said
+    for i, f in enumerate(live):
+        clock.at(i * 0.02, lambda f=f: track.push(f))
+    clock.run_due()
+    out, when = [], []
+    for _ in range(330):
+        out.append(int(np.median((await track.recv()).to_ndarray())))
+        when.append(clock.now)
+    track.stop()
+    signs = [v > 0 for v in out if v != 0]
+    first_live = signs.index(False)
+    assert all(signs[:first_live]) and not any(signs[first_live:])  # in order, none lost
+    assert 197 <= first_live <= 200
+    # The backlog went out at 4x: 200 frames in about 200 * 20 ms / 4.
+    assert when[first_live] == pytest.approx(200 * 0.02 / MIC_CATCH_UP, abs=0.12)
+    assert track._behind() == 0 and track.dropped == 0
+    assert when[-1] == pytest.approx((330 - 1 - 200) * 0.02, abs=0.03)  # back on schedule
+    # On time again, the usual cap holds: a flood is dropped, not kept.
+    for _ in range(60):
+        track.push(np.zeros(320, dtype=np.int16))
+    assert track.dropped > 0
+
+
+def test_preloaded_audio_goes_ahead_of_audio_already_pushed():
+    track, _ = fake_mic_track()
+    track.push(np.full(320, 9, dtype=np.int16))
+    track.preload([np.full(320, i, dtype=np.int16) for i in (1, 2, 3)])
+    assert [int(f[0]) for f in track._queue] == [1, 2, 3, 9]
+    track.stop()
+
+
+async def test_audio_queued_before_the_first_frame_is_caught_up_not_kept_as_delay():
+    # The call's microphone loop starts pushing before WebRTC asks for the first frame
+    # (0.3 to 0.6 s on bedroom-2): that audio is owed, not extra latency for the call.
+    track, clock = fake_mic_track()
+    for i in range(400):
+        clock.at(i * 0.02, lambda: track.push(tone(0.02)))
+    clock.run_due()
+    await clock.sleep(0.5)  # 26 frames queued, none sent yet
+    seen = []
+    for _ in range(120):
+        await track.recv()
+        seen.append((clock.now, depth(track)))
+    track.stop()
+    assert track.dropped == 0
+    assert max(d for t, d in seen if t >= 1.5) <= 2  # caught up: about a frame buffered
+
+
+def numbered(n: int, start: int = 0) -> list:
+    return [np.full(320, start + i, dtype=np.int16) for i in range(n)]
+
+
+async def test_before_the_track_sends_it_keeps_the_newest_second():
+    from roark_device.call import _MIC_PRESTART_FRAMES
+
+    track, _ = fake_mic_track()
+    for f in numbered(_MIC_PRESTART_FRAMES + 30, start=1):
+        track.push(f)
+    kept = [int(f[0]) for f in track._queue]
+    assert kept == list(range(31, _MIC_PRESTART_FRAMES + 31))  # the oldest went, in order
+    assert track.dropped == 30
+    track.stop()
+
+
+async def test_a_long_preroll_and_live_audio_before_the_first_frame_are_all_kept():
+    # A 10 s pre-roll plus the live audio that came before WebRTC asked for audio.
+    track, _ = fake_mic_track()
+    track.preload(numbered(500, start=1))
+    for f in numbered(20, start=1001):
+        track.push(f)
+    kept = [int(f[0]) for f in track._queue]
+    assert kept == list(range(1, 501)) + list(range(1001, 1021))
+    assert track.dropped == 0
+    track.stop()
+
+
+async def test_past_the_preroll_bound_only_the_oldest_beyond_it_are_dropped():
+    from roark_device.call import _MIC_PRESTART_FRAMES, MIC_BUFFER_FRAMES
+
+    track, _ = fake_mic_track()
+    track.preload(numbered(100, start=1))
+    for f in numbered(200, start=1001):
+        track.push(f)
+    bound = 100 + max(_MIC_PRESTART_FRAMES, 2 * MIC_BUFFER_FRAMES)
+    kept = [int(f[0]) for f in track._queue]
+    assert len(kept) == bound and track.dropped == 300 - bound
+    assert kept == (list(range(1, 101)) + list(range(1001, 1201)))[-bound:]
+    track.stop()
+
+
+async def test_a_consumer_too_slow_for_the_catch_up_gets_the_usual_cap_in_time():
+    from roark_device.call import _CATCH_UP_BUDGET, MIC_BUFFER_FRAMES
+
+    track, clock = fake_mic_track()
+    track.preload([tone(0.02)] * 150)  # 3 s said while connecting
+    for i in range(3000):
+        clock.at(i * 0.02, lambda: track.push(tone(0.02)))
+    clock.run_due()
+    ended_at = None
+    for n in range(1, 1200):
+        await track.recv()
+        await clock.sleep(0.016)  # 16 ms of work per frame: 4x cannot be kept up
+        if ended_at is None and not track._catching_up:
+            ended_at = n
+    track.stop()
+    assert ended_at is not None and ended_at <= _CATCH_UP_BUDGET * 151  # 150 owed + 1
+    assert len(track._queue) <= 2 * MIC_BUFFER_FRAMES + 1  # the delay stays bounded
+    assert track.dropped > 0
+
+
+async def test_a_preload_after_the_track_started_is_caught_up_at_4x():
+    track, clock = fake_mic_track()
+    for i in range(400):
+        clock.at(i * 0.02, lambda: track.push(tone(0.02)))
+    clock.run_due()
+    for _ in range(5):
+        await track.recv()
+    track.preload([tone(0.02)] * 40)
+    when = []
+    for _ in range(12):
+        await track.recv()
+        when.append(clock.now)
+    track.stop()
+    gaps = [b - a for a, b in itertools.pairwise(when)]
+    assert all(g == pytest.approx(0.005) for g in gaps)  # behind by 40 frames: 4x
+
+
+class _ScriptedAudio:
+    """A microphone that hears a numbered frame each read; the speaker plays when told."""
+
+    def __init__(self, *, fail_after: int | None = None) -> None:
+        self.n = 0
+        self.is_playing = False
+        self.fail_after = fail_after
+
+    def drain_input(self) -> None:
+        pass
+
+    async def read(self):
+        await asyncio.sleep(0)
+        self.n += 1
+        if self.fail_after is not None and self.n > self.fail_after:
+            raise OSError("the microphone went away")
+        return np.full(320, self.n, dtype=np.int16)
+
+
+async def until(predicate) -> None:
+    for _ in range(10_000):
+        if predicate():
+            return
+        await asyncio.sleep(0)
+    raise AssertionError("timed out")
+
+
+async def test_the_speech_buffer_keeps_the_newest_max_secs():
+    from roark_device.call import SpeechBuffer
+
+    audio = _ScriptedAudio()
+    buffer = SpeechBuffer(audio, max_secs=1.0)  # 50 frames
+    buffer.start()
+    await until(lambda: audio.n >= 80)
+    frames = await buffer.take()
+    assert len(frames) == 50
+    values = [int(f[0]) for f in frames]
+    assert values == list(range(values[0], values[0] + 50)) and values[0] > 20
+
+
+async def test_with_half_duplex_the_wake_tone_is_kept_as_silence():
+    from roark_device.call import SpeechBuffer
+
+    audio = _ScriptedAudio()
+    buffer = SpeechBuffer(audio, half_duplex=True)
+    audio.is_playing = True
+    buffer.start()
+    await until(lambda: audio.n >= 5)
+    audio.is_playing = False
+    await until(lambda: audio.n >= 10)
+    frames = await buffer.take()
+    loud = [bool(np.abs(f).max()) for f in frames]
+    assert not any(loud[:4]) and all(loud[-3:])
+
+
+async def test_a_microphone_failing_while_connecting_does_not_raise_from_take(caplog):
+    from roark_device.call import SpeechBuffer
+
+    audio = _ScriptedAudio(fail_after=5)
+    buffer = SpeechBuffer(audio)
+    buffer.start()
+    await until(lambda: audio.n > 5)
+    await asyncio.sleep(0)
+    frames = await buffer.take()
+    assert len(frames) == 5
+    assert "while the call connected failed" in caplog.text
+
+
+def test_the_mic_track_constants_are_what_the_docs_say():
+    from roark_device.call import _MIC_PRESTART_FRAMES
+
+    assert _MIC_PRESTART_FRAMES == 50  # 1 s before the track sends
+
+
+async def test_a_slow_first_frame_after_a_preroll_keeps_the_start_of_the_sentence():
+    # The first recv a second after the pre-roll went in: 150 frames said while connecting,
+    # then 50 live ones. None of the sentence's start may go.
+    track, _ = fake_mic_track()
+    track.preload(numbered(150, start=1))
+    for f in numbered(50, start=1001):
+        track.push(f)
+    kept = [int(f[0]) for f in track._queue]
+    assert kept == list(range(1, 151)) + list(range(1001, 1051))
+    assert track.dropped == 0
+    track.stop()
+
+
+async def test_a_catch_up_raises_the_bound_and_trims_to_the_usual_cap_when_it_ends():
+    from roark_device.call import _MIC_PRESTART_FRAMES, MIC_BUFFER_FRAMES
+
+    track, clock = fake_mic_track()
+    for _ in range(_MIC_PRESTART_FRAMES):  # a full second queued before the first frame
+        track.push(tone(0.02))
+    await track.recv()  # owed: a catch-up, and the bound raised at its start
+    assert track._catching_up
+    for _ in range(25):  # more than the 1 s pre-start bound, within the raised one
+        track.push(tone(0.02))
+    assert track.dropped == 0
+    for i in range(1, 2000):  # live audio keeps coming meanwhile
+        clock.at(i * 0.02, lambda: track.push(tone(0.02)))
+    while track._catching_up:
+        await track.recv()
+        if track._catching_up:
+            await clock.sleep(0.016)  # too slow for 4x: it ends out of budget, still behind
+    # It ended and trimmed to the usual cap at once.
+    assert len(track._queue) <= MIC_BUFFER_FRAMES + min(track._behind(), MIC_BUFFER_FRAMES)
+    track.stop()

@@ -5,7 +5,13 @@ from roark_device.call import Call, CallResult, EndReason
 from roark_device.client import Backoff, DeviceState, RoarkDevice
 from roark_device.config import DeviceConfig, load_config
 from roark_device.errors import ConfigError, RoarkApiError, RoarkDeviceError, SessionJoinError
-from roark_device.events import AgentEvent, OtherEvent, parse_agent_event
+from roark_device.events import (
+    TURN_STATES,
+    AgentEvent,
+    OtherEvent,
+    TurnStateEvent,
+    parse_agent_event,
+)
 from roark_device.signaling import (
     DEFAULT_BASE_URL,
     DeviceConversation,
@@ -17,6 +23,7 @@ from roark_device.tools import Param, Tool, ToolRegistry
 
 __all__ = [
     "DEFAULT_BASE_URL",
+    "TURN_STATES",
     "AgentEvent",
     "Backoff",
     "Call",
@@ -35,6 +42,7 @@ __all__ = [
     "SessionJoinError",
     "Tool",
     "ToolRegistry",
+    "TurnStateEvent",
     "__version__",
     "join_device_session",
     "load_config",

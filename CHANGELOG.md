@@ -8,6 +8,11 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- `TurnStateEvent` (`turn_state` on the data channel): `user_speaking`,
+  `bot_speaking`, `thinking` or `idle`, sent on each change, plus `interrupted` when
+  the user cuts the agent off (cascade agents only), after which the device should
+  flush queued agent audio. `TURN_STATES` lists them. A state not in the list passes
+  through as it came.
 - `RoarkDevice.end_call()` ends the call in progress, or the one still starting
   (minting, joining, retrying: it ends as soon as it is up), and keeps `run()`
   going. The device goes back to listening for the wake word, with no end tone.
@@ -31,8 +36,8 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - `mint_device_conversation` and `join_device_session` take `tools=` and
   `context=`. On connect they replace the values from the mint, which is meant for
   a session opened ahead of the wake.
-- `OtherEvent`: an event type this version does not know (for example
-  `turn_state`) reaches `on_event` instead of being dropped.
+- `OtherEvent`: an event type this version does not know (one added after
+  this release) reaches `on_event` instead of being dropped.
 
 ### Changed
 

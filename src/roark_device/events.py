@@ -130,9 +130,41 @@ class NamedEvent(AgentEventBase):
     type: Literal["event"] = "event"
 
 
+# TurnStateEvent.state values. The first four are states, sent on each change; "interrupted"
+# is an edge (the user cut the agent off) followed at once by the state now in force.
+TURN_STATES: frozenset[str] = frozenset(
+    {"user_speaking", "bot_speaking", "thinking", "idle", "interrupted"}
+)
+
+
+@dataclass(frozen=True)
+class TurnStateEvent(AgentEventBase):
+    """Whose turn it is, from the agent runtime, sent when it changes.
+
+    ``state`` is one of ``TURN_STATES``:
+
+    - ``user_speaking``, ``bot_speaking``: someone is talking.
+    - ``thinking``: the user's turn ended and the agent has not started speaking yet, or
+      a tool call is running. A reply with no speech goes back to ``idle``.
+    - ``idle``: nobody is talking.
+    - ``interrupted``: the user cut the agent off mid-speech. Flush any agent audio still
+      queued for playback; the current state (normally ``user_speaking``) follows at once.
+      Not every agent sends it (see Roark's docs for which do).
+
+    A state this SDK does not list is passed through as it came.
+    """
+
+    state: str
+    type: Literal["turn_state"] = "turn_state"
+
+    @property
+    def interrupted(self) -> bool:
+        return self.state == "interrupted"
+
+
 @dataclass(frozen=True)
 class OtherEvent(AgentEventBase):
-    """An event type this version of the SDK does not know (for example ``turn_state``).
+    """An event type this version of the SDK does not know.
 
     Delivered so a device can use a new event as soon as Roark sends it, without
     waiting for an SDK release. ``type`` is its name on the data channel and ``raw``
@@ -154,6 +186,7 @@ AgentEvent = (
     | ErrorEvent
     | TurnLatencyEvent
     | NamedEvent
+    | TurnStateEvent
     | OtherEvent
 )
 
@@ -169,6 +202,7 @@ AGENT_EVENT_TYPES: frozenset[str] = frozenset(
         "ended",
         "error",
         "turn_latency",
+        "turn_state",
         "event",
     }
 )
@@ -295,4 +329,9 @@ def parse_agent_event(data: Any) -> AgentEvent | None:
             llm_ms=_num(data.get("llmMs")),
             tts_ms=_num(data.get("ttsMs")),
         )
+    if kind == "turn_state":
+        state = _str(data.get("state"))
+        if not state:
+            return OtherEvent(**base, type=kind)
+        return TurnStateEvent(**base, state=state)
     return NamedEvent(**base, name=_str(data.get("name")), payload=_dict(data.get("payload")))

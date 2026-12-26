@@ -643,13 +643,13 @@ async def test_a_long_preroll_and_live_audio_before_the_first_frame_are_all_kept
 
 
 async def test_past_the_preroll_bound_only_the_oldest_beyond_it_are_dropped():
-    from roark_device.call import MIC_BUFFER_FRAMES
+    from roark_device.call import _MIC_PRESTART_FRAMES, MIC_BUFFER_FRAMES
 
     track, _ = fake_mic_track()
     track.preload(numbered(100, start=1))
     for f in numbered(200, start=1001):
         track.push(f)
-    bound = 100 + 2 * MIC_BUFFER_FRAMES
+    bound = 100 + max(_MIC_PRESTART_FRAMES, 2 * MIC_BUFFER_FRAMES)
     kept = [int(f[0]) for f in track._queue]
     assert len(kept) == bound and track.dropped == 300 - bound
     assert kept == (list(range(1, 101)) + list(range(1001, 1201)))[-bound:]
@@ -759,3 +759,44 @@ async def test_a_microphone_failing_while_connecting_does_not_raise_from_take(ca
     frames = await buffer.take()
     assert len(frames) == 5
     assert "while the call connected failed" in caplog.text
+
+
+def test_the_mic_track_constants_are_what_the_docs_say():
+    from roark_device.call import _MIC_PRESTART_FRAMES
+
+    assert _MIC_PRESTART_FRAMES == 50  # 1 s before the track sends
+
+
+async def test_a_slow_first_frame_after_a_preroll_keeps_the_start_of_the_sentence():
+    # The first recv a second after the pre-roll went in: 150 frames said while connecting,
+    # then 50 live ones. None of the sentence's start may go.
+    track, _ = fake_mic_track()
+    track.preload(numbered(150, start=1))
+    for f in numbered(50, start=1001):
+        track.push(f)
+    kept = [int(f[0]) for f in track._queue]
+    assert kept == list(range(1, 151)) + list(range(1001, 1051))
+    assert track.dropped == 0
+    track.stop()
+
+
+async def test_a_catch_up_raises_the_bound_and_trims_to_the_usual_cap_when_it_ends():
+    from roark_device.call import _MIC_PRESTART_FRAMES, MIC_BUFFER_FRAMES
+
+    track, clock = fake_mic_track()
+    for _ in range(_MIC_PRESTART_FRAMES):  # a full second queued before the first frame
+        track.push(tone(0.02))
+    await track.recv()  # owed: a catch-up, and the bound raised at its start
+    assert track._catching_up
+    for _ in range(25):  # more than the 1 s pre-start bound, within the raised one
+        track.push(tone(0.02))
+    assert track.dropped == 0
+    for i in range(1, 2000):  # live audio keeps coming meanwhile
+        clock.at(i * 0.02, lambda: track.push(tone(0.02)))
+    while track._catching_up:
+        await track.recv()
+        if track._catching_up:
+            await clock.sleep(0.016)  # too slow for 4x: it ends out of budget, still behind
+    # It ended and trimmed to the usual cap at once.
+    assert len(track._queue) <= MIC_BUFFER_FRAMES + min(track._behind(), MIC_BUFFER_FRAMES)
+    track.stop()

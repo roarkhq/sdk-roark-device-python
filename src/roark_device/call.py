@@ -200,7 +200,11 @@ def _mic_track_class() -> type:
             if not frames:
                 return
             self._queue.extendleft(reversed(list(frames)))
-            self._hard_cap = max(self._hard_cap, len(self._queue) + 2 * MIC_BUFFER_FRAMES)
+            # Room for the live audio that comes before WebRTC asks for the first frame too.
+            self._hard_cap = max(
+                self._hard_cap,
+                len(self._queue) + max(_MIC_PRESTART_FRAMES, 2 * MIC_BUFFER_FRAMES),
+            )
             if self._start is not None:  # before then, the first frame counts it as owed
                 self._start -= len(frames) * _FRAME_SECS
                 self._begin_catch_up(len(frames))

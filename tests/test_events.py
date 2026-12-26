@@ -118,6 +118,10 @@ def test_bad_field_types_do_not_raise():
     assert isinstance(ended, EndedEvent) and ended.reason == "completed"
 
 
+def test_the_turn_states():
+    assert {"user_speaking", "bot_speaking", "thinking", "idle", "interrupted"} == TURN_STATES
+
+
 @pytest.mark.parametrize("state", sorted(TURN_STATES))
 def test_turn_state(state):
     message = {"v": 1, "type": "turn_state", "ts": 1700000000123, "state": state}

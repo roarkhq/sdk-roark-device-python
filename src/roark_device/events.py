@@ -145,11 +145,11 @@ class TurnStateEvent(AgentEventBase):
 
     - ``user_speaking``, ``bot_speaking``: someone is talking.
     - ``thinking``: the user's turn ended and the agent has not started speaking yet, or
-      a tool call is running. A reply with no speech goes back to ``idle`` after 1.5 s.
+      a tool call is running. A reply with no speech goes back to ``idle``.
     - ``idle``: nobody is talking.
     - ``interrupted``: the user cut the agent off mid-speech. Flush any agent audio still
       queued for playback; the current state (normally ``user_speaking``) follows at once.
-      Sent by cascade agents only; speech-to-speech agents (gpt-live) never send it.
+      Not every agent sends it (see Roark's docs for which do).
 
     A state this SDK does not list is passed through as it came.
     """

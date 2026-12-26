@@ -6,6 +6,7 @@ import pytest
 
 from roark_device.events import (
     AGENT_EVENT_TYPES,
+    TURN_STATES,
     CheckpointEvent,
     ConnectedEvent,
     DtmfReceivedEvent,
@@ -18,11 +19,12 @@ from roark_device.events import (
     ToolCallEvent,
     TranscriptEvent,
     TurnLatencyEvent,
+    TurnStateEvent,
     parse_agent_event,
 )
 
 
-def test_the_type_set_matches_the_web_sdk():
+def test_the_type_set_matches_the_web_sdk_plus_turn_state():
     assert {
         "connected",
         "transcript",
@@ -34,6 +36,7 @@ def test_the_type_set_matches_the_web_sdk():
         "ended",
         "error",
         "turn_latency",
+        "turn_state",
         "event",
     } == AGENT_EVENT_TYPES
 
@@ -46,10 +49,10 @@ def test_non_events_are_dropped(data):
 
 
 def test_an_unknown_event_type_comes_through_as_other():
-    message = {"type": "turn_state", "v": 1, "ts": 1700000000000, "state": "thinking"}
+    message = {"type": "speaker_changed", "v": 1, "ts": 1700000000000, "who": "agent"}
     event = parse_agent_event(json.dumps(message))
     assert isinstance(event, OtherEvent)
-    assert event.type == "turn_state"
+    assert event.type == "speaker_changed"
     assert event.v == 1 and event.ts == 1700000000000
     assert event.raw == message
 
@@ -113,3 +116,25 @@ def test_bad_field_types_do_not_raise():
     assert event.name == "" and event.arguments == {}
     ended = parse_agent_event(b'{"type": "ended"}')
     assert isinstance(ended, EndedEvent) and ended.reason == "completed"
+
+
+@pytest.mark.parametrize("state", sorted(TURN_STATES))
+def test_turn_state(state):
+    message = {"v": 1, "type": "turn_state", "ts": 1700000000123, "state": state}
+    event = parse_agent_event(json.dumps(message))
+    assert isinstance(event, TurnStateEvent)
+    assert event.state == state and event.type == "turn_state"
+    assert event.v == 1 and event.ts == 1700000000123 and event.raw == message
+    assert event.interrupted is (state == "interrupted")
+
+
+def test_a_turn_state_this_sdk_does_not_list_passes_through():
+    event = parse_agent_event('{"type": "turn_state", "state": "listening"}')
+    assert isinstance(event, TurnStateEvent) and event.state == "listening"
+    assert not event.interrupted
+
+
+@pytest.mark.parametrize("state", [None, "", 3])
+def test_a_turn_state_without_a_state_is_other(state):
+    event = parse_agent_event(json.dumps({"type": "turn_state", "state": state}))
+    assert isinstance(event, OtherEvent) and event.type == "turn_state"

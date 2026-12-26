@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 from typing import Any
 
@@ -520,7 +521,7 @@ async def test_the_mic_track_catches_up_at_4x_real_time():
     track, clock = fake_mic_track()
     when = await stall_then_catch_up(track, clock, stall=0.25, frames=10)
     track.stop()
-    gaps = [b - a for a, b in zip(when[1:], when[2:], strict=False)]
+    gaps = [b - a for a, b in itertools.pairwise(when[1:])]
     assert all(g == pytest.approx(0.005) for g in gaps)  # 20 ms / 4, not back to back
 
 

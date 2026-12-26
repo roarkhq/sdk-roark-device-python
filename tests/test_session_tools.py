@@ -24,6 +24,7 @@ from roark_device.tools import (
     MAX_DEVICE_TOOLS,
     MAX_SESSION_TOOLS,
     MAX_SESSION_TOOLS_BYTES,
+    RESERVED_TOOL_NAMES,
     ToolDefinitionError,
 )
 
@@ -441,6 +442,10 @@ async def _ok(**_: object) -> str:
     return "ok"
 
 
+async def _no_args() -> str:
+    return "ok"
+
+
 def _tool(i: int) -> Tool:
     return Tool(f"t{i}", "A tool.", {"type": "object", "properties": {}}, _ok, 5.0, False)
 
@@ -550,3 +555,66 @@ def test_the_byte_count_is_javascripts_exactly():
     over.include(_named("a"))
     over.include(_padded("b", pad + 1))
     assert [e["name"] for e in over.session_entries()] == ["a"]  # one byte over: left out
+
+
+def test_the_reserved_names():
+    assert {
+        "end_call",
+        "silence",
+        "dtmf",
+        "verbatim",
+        "hold",
+        "check_texts",
+        "end_chat",
+        "stay_silent",
+        "transition_node",
+        "search_knowledge",
+    } == RESERVED_TOOL_NAMES
+
+
+@pytest.mark.parametrize("name", ["lamp\n", "\nlamp", "lamp\r"])
+def test_a_name_with_a_line_break_is_refused(name):
+    registry = ToolRegistry(max_tools=MAX_SESSION_TOOLS)
+    registry.include(_named(name))
+    assert registry.session_entries() == []
+    with pytest.raises(ToolDefinitionError, match="must be 1 to 64"):
+        ToolRegistry().tool(name=name, description="x.")(_no_args)
+
+
+@pytest.mark.parametrize(("given", "sent"), [(60.0, 30000), (0.2, 1000), (12.5, 12500)])
+def test_a_directly_built_tool_s_timeout_is_kept_in_range(caplog, given, sent):
+    tool = Tool("t", "A tool.", {"type": "object", "properties": {}}, _ok, given, False)
+    with caplog.at_level(logging.WARNING):
+        assert tool.session_entry()["timeoutMs"] == sent
+    assert any("out of Roark's range" in r.getMessage() for r in caplog.records) is (given != 12.5)
+
+
+def test_the_byte_count_matches_javascript_for_non_ascii():
+    # node -e 'console.log(Buffer.byteLength(JSON.stringify([{name:"é",d:"日本 😀"}])))' -> 33
+    from roark_device.tools import _json_bytes
+
+    assert _json_bytes([{"name": "é", "d": "日本 😀"}]) == 33
+    assert _json_bytes([{"a": 1, "b": [True, None]}]) == len(b'[{"a":1,"b":[true,null]}]')
+
+
+def test_the_decorator_counts_the_description_as_javascript_does():
+    registry = ToolRegistry()
+    with pytest.raises(ToolDefinitionError, match="description"):
+        # 600 characters to Python, 1200 to JavaScript: over the limit.
+        registry.tool(name="emoji", description="😀" * 600)(_no_args)
+    registry.tool(name="fits", description="😀" * 512)(_no_args)
+
+
+def test_a_tool_that_is_not_valid_json_is_left_out(caplog):
+    registry = ToolRegistry(max_tools=MAX_SESSION_TOOLS)
+    nan = {"type": "object", "properties": {"x": {"type": "number", "maximum": float("nan")}}}
+    registry.include(Tool("nan", "NaN.", nan, _ok, 5.0, False))
+    registry.include(_named("surrogate", "bad \ud800 text"))
+    registry.include(_named("good"))
+    with caplog.at_level(logging.WARNING):
+        assert [e["name"] for e in registry.session_entries()] == ["good"]
+    assert sum("not valid JSON" in r.getMessage() for r in caplog.records) == 2
+
+
+def test_a_lone_surrogate_in_the_context_does_not_fail_the_call():
+    assert fit_context("snapshot \ud800 end") == "snapshot ? end"

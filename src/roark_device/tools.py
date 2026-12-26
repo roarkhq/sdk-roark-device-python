@@ -86,7 +86,7 @@ MAX_DESCRIPTION_CHARS = 1024
 # agent is still waiting for it rather than after the agent has reported a timeout.
 REPLY_MARGIN_SECS = 0.25
 
-_NAME = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
+_NAME = re.compile(r"[a-zA-Z0-9_-]{1,64}")  # always fullmatch: "$" would let "lamp\n" through
 
 ToolFunction = Callable[..., Any]
 F = TypeVar("F", bound=ToolFunction)
@@ -158,12 +158,21 @@ class Tool:
                 MAX_DESCRIPTION_CHARS,
             )
             description = _js_cut(description, MAX_DESCRIPTION_CHARS)
+        # The registry refuses a timeout out of range, but a Tool built directly is not checked.
+        timeout = min(max(self.timeout, MIN_TIMEOUT_SECS), MAX_TIMEOUT_SECS)
+        if timeout != self.timeout:
+            logger.warning(
+                "Tool %r: a timeout of %g s is out of Roark's range; sending %g s",
+                self.name,
+                self.timeout,
+                timeout,
+            )
         return {
             "name": self.name,
             "description": description,
             "parameters": self.parameters,
             "changesData": self.changes_data,
-            "timeoutMs": round(self.timeout * 1000),
+            "timeoutMs": round(timeout * 1000),
         }
 
 
@@ -259,7 +268,7 @@ class ToolRegistry:
         changes_data: bool = False,
     ) -> Tool:
         tool_name = name or function.__name__
-        if not _NAME.match(tool_name):
+        if not _NAME.fullmatch(tool_name):
             raise ToolDefinitionError(
                 f"tool name {tool_name!r} must be 1 to 64 letters, digits, '_' or '-'"
             )
@@ -343,7 +352,14 @@ class ToolRegistry:
                 )
                 continue
             entry = tool.session_entry()
-            cost = _json_bytes(entry) + (1 if entries else 0)  # and the comma before it
+            try:
+                cost = _json_bytes(entry) + (1 if entries else 0)  # and the comma before it
+            except (ValueError, UnicodeEncodeError) as e:
+                # NaN/Infinity (not JSON) or a lone surrogate (not UTF-8): it cannot be sent.
+                logger.warning(
+                    "Tool %r is left out of the call: it is not valid JSON (%s)", tool.name, e
+                )
+                continue
             if size + cost > MAX_SESSION_TOOLS_BYTES:
                 logger.warning(
                     "Tool %r is left out of the call: the tools would pass %d bytes",
@@ -766,7 +782,7 @@ def _parse_docstring(doc: str) -> tuple[str, dict[str, str]]:
 
 
 def _session_name_problem(name: str) -> str | None:
-    if not _NAME.match(name):
+    if not _NAME.fullmatch(name):
         return "a name is 1 to 64 letters, digits, _ or -"
     if name in RESERVED_TOOL_NAMES or name.startswith(RESERVED_TOOL_PREFIX):
         return "Roark keeps that name for its own tools"
@@ -775,7 +791,7 @@ def _session_name_problem(name: str) -> str | None:
 
 def _js_length(text: str) -> int:
     """The length Roark measures (JavaScript's: UTF-16 code units)."""
-    return len(text.encode("utf-16-le")) // 2
+    return len(text.encode("utf-16-le", errors="surrogatepass")) // 2
 
 
 def _js_cut(text: str, limit: int) -> str:
@@ -793,4 +809,7 @@ def _js_cut(text: str, limit: int) -> str:
 
 def _json_bytes(value: Any) -> int:
     """Its size as Roark measures it: UTF-8 of JavaScript's ``JSON.stringify`` (no spaces)."""
-    return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    # Floats from 1e16 to 1e21 print a few bytes shorter here than in JavaScript;
+    # schemas don't carry them.
+    text = json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    return len(text.encode("utf-8"))

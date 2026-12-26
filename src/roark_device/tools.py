@@ -56,6 +56,9 @@ MAX_RESULT_CHARS = 4000
 MAX_ERROR_CHARS = 500
 # An agent takes at most this many device tools, so a device offers no more.
 MAX_DEVICE_TOOLS = 16
+# With session tools (RoarkDevice(session_tools=True)) the device sends its tools with each call
+# instead of having them configured on the agent, and may offer this many.
+MAX_SESSION_TOOLS = 64
 DEFAULT_TIMEOUT_SECS = 10.0
 # The agent's bounds on a device tool's timeoutMs.
 MIN_TIMEOUT_SECS = 1.0
@@ -122,6 +125,16 @@ class Tool:
         }
         return entry
 
+    def session_entry(self) -> dict[str, Any]:
+        """The tool as sent with a call (session tools): ``parameters`` is the full JSON Schema."""
+        return {
+            "name": self.name,
+            "description": self.description,
+            "parameters": self.parameters,
+            "changesData": self.changes_data,
+            "timeoutMs": round(self.timeout * 1000),
+        }
+
 
 class ToolRegistry:
     """The tools a device offers. ``RoarkDevice.tool`` registers into one of these.
@@ -130,9 +143,13 @@ class ToolRegistry:
     does not have; a tool registered here always wins over a default of the same name.
     """
 
-    def __init__(self, *, defaults: ToolRegistry | None = None) -> None:
+    def __init__(
+        self, *, defaults: ToolRegistry | None = None, max_tools: int = MAX_DEVICE_TOOLS
+    ) -> None:
         self._tools: dict[str, Tool] = {}
         self.defaults = defaults
+        # MAX_DEVICE_TOOLS for tools configured on the agent; MAX_SESSION_TOOLS with session tools.
+        self.max_tools = max_tools
 
     def __contains__(self, name: object) -> bool:
         return name in self._tools
@@ -246,10 +263,15 @@ class ToolRegistry:
         """Add an already-built tool (from another registry, say)."""
         if tool.name in self._tools:
             raise ToolDefinitionError(f"a tool named {tool.name!r} is already registered")
-        if len(self._tools) >= MAX_DEVICE_TOOLS:
+        if len(self._tools) >= self.max_tools:
+            more = (
+                ""
+                if self.max_tools >= MAX_SESSION_TOOLS
+                else f" (up to {MAX_SESSION_TOOLS} with session_tools=True)"
+            )
             raise ToolDefinitionError(
-                f"cannot add {tool.name!r}: a device offers at most {MAX_DEVICE_TOOLS} tools, "
-                f"the most an agent takes, and {len(self._tools)} are registered "
+                f"cannot add {tool.name!r}: a device offers at most {self.max_tools} tools{more}"
+                f", and {len(self._tools)} are registered "
                 f"({', '.join(self._tools)})"
             )
         self._tools[tool.name] = tool
@@ -262,6 +284,19 @@ class ToolRegistry:
     def schemas(self) -> list[dict[str, Any]]:
         """Every tool as the agent config's device entry."""
         return [tool.schema() for tool in self._tools.values()]
+
+    def session_entries(self) -> list[dict[str, Any]]:
+        """What a call sends with session tools: this registry's tools, then the defaults
+        none of them overrides (the built-ins), at most ``MAX_SESSION_TOOLS`` in all."""
+        tools = [*self._tools.values(), *self.default_tools]
+        if len(tools) > MAX_SESSION_TOOLS:
+            logger.warning(
+                "%d device tools; a call takes at most %d, so %s are left out",
+                len(tools),
+                MAX_SESSION_TOOLS,
+                ", ".join(t.name for t in tools[MAX_SESSION_TOOLS:]),
+            )
+        return [t.session_entry() for t in tools[:MAX_SESSION_TOOLS]]
 
     async def dispatch(self, request: dict[str, Any]) -> dict[str, Any]:
         """Run one ``tool_call_request`` and return its ``tool_call_result``. Never raises."""

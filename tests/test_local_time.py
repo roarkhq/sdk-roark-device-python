@@ -181,8 +181,7 @@ async def test_an_older_api_is_retried_once_without_the_fields(api, caplog):
     [line] = [r for r in caplog.records if "does not take" in r.getMessage()]
     assert line.levelno == logging.INFO
     assert line.getMessage() == (
-        "Roark's API does not take timezone or utcOffsetMinutes yet; "
-        "minting without the device's local time"
+        "Roark's API does not take timezone or utcOffsetMinutes yet; sending mint without them"
     )
 
 

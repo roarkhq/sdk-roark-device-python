@@ -136,7 +136,7 @@ device = RoarkDevice(api_key="...", agent_id="...", wake_word=OpenWakeWordEngine
 asyncio.run(device.run())
 ```
 
-`on_event` receives typed agent events (`TranscriptEvent`, `TurnLatencyEvent`, `EndedEvent`, …), mirroring the web SDK. `on_state` receives `idle`, `connecting`, `in_call` and `stopped`, which is handy for an LED. `await device.talk()` runs a single call without a wake word, on its own: don't call it while `run()` is going. Inside `run()`, use these instead:
+`on_event` receives typed agent events (`TranscriptEvent`, `TurnLatencyEvent`, `EndedEvent`, …), mirroring the web SDK. An event type this SDK version does not know yet (for example `turn_state`) comes through as `OtherEvent`, with its `type` and the whole message in `raw`. `on_state` receives `idle`, `connecting`, `in_call` and `stopped`, which is handy for an LED. `await device.talk()` runs a single call without a wake word, on its own: don't call it while `run()` is going. Inside `run()`, use these instead:
 
 - `device.trigger()` starts a call as if the wake word had been heard, for a button or a tap on a screen. It counts only while the device is listening (`idle`) and returns whether it was taken. It is safe from any thread.
 - `device.end_call()` ends the call in progress, or the one starting, and keeps listening, with no end tone (`EndReason.ENDED_BY_DEVICE`). `device.stop()` ends any call and leaves `run()`. Call both from the event loop's thread; from another thread use `loop.call_soon_threadsafe(device.end_call)`.
@@ -197,6 +197,18 @@ During a call the agent sends `tool_call_request` on the data channel and the de
 - An unknown tool name, a handler exception, or a handler that runs past its `timeout` (1 to 30 s, default 10) becomes an error result the agent can say back. The device answers just before the agent stops waiting.
 - A tool with `changes_data=True` is not cancelled when it runs late or the call ends, so a half-done change still finishes. Read-only tools are cancelled.
 - A result is a string (or JSON-able value, sent as JSON). Keep it short: the agent reads it out. Roark truncates results past 4,000 characters; `None` reads as "Done.".
+
+### Session tools and context
+
+An agent set to take its device tools from the device (`deviceToolSource: DEVICE`) needs no tool entries in Roark: with `RoarkDevice(session_tools=True)` the device sends its tools with each call. That allows up to 64 tools instead of 16, each with its full JSON Schema (arrays, objects, integers and enums included). The built-ins your tools leave in place go too.
+
+`RoarkDevice(context=...)` adds text to the agent's prompt for each call, such as a snapshot of the home. Pass a string, or a function (sync or async) that the device calls at each call so the text is fresh. Up to 8 KB is sent, and anything longer is cut with a warning. If the function raises, the call goes ahead without context.
+
+```python
+device = RoarkDevice(api_key, agent_id, session_tools=True, context=home_snapshot)
+```
+
+Both go with the mint. An API from before these fields refuses them, and the device then mints again without them. A refused `tools` is logged as a warning, because the agent is left with only the tools configured on it.
 
 [`examples/home_assistant`](examples/home_assistant) is a complete example: lights, switches, a thermostat and sensors over Home Assistant's REST API.
 

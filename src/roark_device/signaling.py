@@ -25,7 +25,7 @@ import asyncio
 import contextlib
 import logging
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -185,6 +185,32 @@ async def _request(
 
 # Mint-body fields older customer APIs refuse; a 400 naming one is retried without them.
 LOCAL_TIME_FIELDS = ("timezone", "utcOffsetMinutes")
+# Session tools and context (sent at mint and again at connect, where they replace the mint's).
+SESSION_FIELDS = ("tools", "context")
+# The most context a call takes, in bytes of UTF-8.
+MAX_CONTEXT_BYTES = 8192
+
+
+def fit_context(text: str) -> str:
+    """``text`` cut to ``MAX_CONTEXT_BYTES`` of UTF-8, on a character boundary."""
+    data = text.encode("utf-8")
+    if len(data) <= MAX_CONTEXT_BYTES:
+        return text
+    logger.warning(
+        "The call context is %d bytes; Roark takes %d, so the end is cut off",
+        len(data),
+        MAX_CONTEXT_BYTES,
+    )
+    return data[:MAX_CONTEXT_BYTES].decode("utf-8", errors="ignore")
+
+
+def session_fields(tools: list[dict[str, Any]] | None, context: str | None) -> dict[str, Any]:
+    fields: dict[str, Any] = {}
+    if tools is not None:
+        fields["tools"] = tools
+    if context is not None:
+        fields["context"] = fit_context(context)
+    return fields
 
 
 async def mint_device_conversation(
@@ -195,13 +221,18 @@ async def mint_device_conversation(
     client_token_ttl_seconds: int | None = None,
     timezone: str | None = None,
     utc_offset_minutes: int | None = None,
+    tools: list[dict[str, Any]] | None = None,
+    context: str | None = None,
     http: aiohttp.ClientSession | None = None,
 ) -> DeviceConversation:
     """Mint a device conversation with the agent. Raises RoarkApiError.
 
     ``timezone`` (IANA) and ``utc_offset_minutes`` tell the agent the device's local
-    time. An API from before they existed refuses them with a 400; the mint is then
-    sent once more without them.
+    time. ``tools`` (``Tool.session_entry()`` dicts) are the device's tools for this
+    call, used when the agent takes its device tools from the device; ``context`` is
+    text for the agent's prompt (at most ``MAX_CONTEXT_BYTES``). An API from before
+    any of these refuses the ones it does not know with a 400 naming them; they are
+    then left out and the mint is sent again.
     """
     body: dict[str, Any] = {"modality": "voice", "channel": "device"}
     if client_token_ttl_seconds is not None:
@@ -210,6 +241,7 @@ async def mint_device_conversation(
         body["timezone"] = timezone
     if utc_offset_minutes is not None:
         body["utcOffsetMinutes"] = utc_offset_minutes
+    body.update(session_fields(tools, context))
     own = http is None
     client = http or aiohttp.ClientSession(
         timeout=aiohttp.ClientTimeout(total=REQUEST_TIMEOUT_SECS)
@@ -217,23 +249,9 @@ async def mint_device_conversation(
     url = f"{base_url.rstrip('/')}/v1/agent/{agent_id}/conversations"
     headers = {"Authorization": f"Bearer {api_key}"}
     try:
-        try:
-            created = await _request(
-                client, "POST", url, step="mint", ok=(200, 201), headers=headers, json=body
-            )
-        except RoarkApiError as e:
-            sent = [f for f in LOCAL_TIME_FIELDS if f in body]
-            if not sent or not _refuses_fields(e, sent):
-                raise
-            logger.info(
-                "Roark's API does not take %s yet; minting without the device's local time",
-                " or ".join(sent),
-            )
-            for f in sent:
-                body.pop(f)
-            created = await _request(
-                client, "POST", url, step="mint", ok=(200, 201), headers=headers, json=body
-            )
+        created = await _post_dropping_unknown(
+            client, url, "mint", (200, 201), headers, body, (*LOCAL_TIME_FIELDS, *SESSION_FIELDS)
+        )
     finally:
         if own:
             await client.close()
@@ -250,6 +268,40 @@ async def mint_device_conversation(
     )
 
 
+async def _post_dropping_unknown(
+    client: aiohttp.ClientSession,
+    url: str,
+    step: str,
+    ok: tuple[int, ...],
+    headers: dict[str, str],
+    body: dict[str, Any],
+    optional: Sequence[str],
+) -> Any:
+    """POST ``body``; while the API refuses optional fields it does not know (a 400 naming
+    them), leave those out and send it again. Each field is dropped at most once."""
+    while True:
+        try:
+            return await _request(client, "POST", url, step=step, ok=ok, headers=headers, json=body)
+        except RoarkApiError as e:
+            sent = [f for f in optional if f in body]
+            refused = [f for f in sent if _refuses_fields(e, [f])]
+            if not refused:
+                raise
+            if any(f in LOCAL_TIME_FIELDS for f in refused):
+                # The zone and the offset came in together: an API without one has neither.
+                refused += [f for f in sent if f in LOCAL_TIME_FIELDS and f not in refused]
+            # Tools left out leave the agent without them: worth more than an info line.
+            logger.log(
+                logging.WARNING if "tools" in refused else logging.INFO,
+                "Roark's API does not take %s yet; sending %s without %s",
+                " or ".join(refused),
+                step,
+                "them" if len(refused) > 1 else "it",
+            )
+            body = {k: v for k, v in body.items() if k not in refused}
+            optional = [f for f in optional if f not in refused]
+
+
 async def join_device_session(
     base_url: str,
     client_token: str,
@@ -257,11 +309,15 @@ async def join_device_session(
     connection_factory: ConnectionFactory | None = None,
     offer_wait_secs: float = OFFER_WAIT_SECS,
     offer_poll_secs: float = OFFER_POLL_SECS,
+    tools: list[dict[str, Any]] | None = None,
+    context: str | None = None,
 ) -> DeviceSession:
     """Open the session, start the hosted agent, answer its offer.
 
-    Raises RoarkApiError when the API refuses a step, SessionJoinError when the call
-    could not be set up. Either way, a session that was opened has been ended.
+    ``tools`` and ``context``, when given, go with the connect and replace the ones sent
+    at mint (a fresh home snapshot at wake, say). Raises RoarkApiError when the API
+    refuses a step, SessionJoinError when the call could not be set up. Either way, a
+    session that was opened has been ended.
     """
     make_connection = connection_factory or pipecat_connection
     base = base_url.rstrip("/")
@@ -313,8 +369,17 @@ async def join_device_session(
             value = _data(body, "poll").get("status")
             return value if isinstance(value, str) else None
 
+        connect_body = session_fields(tools, context)
+
         async def connect() -> None:
-            await _request(http, "POST", f"{path}/connect", step="connect", ok=(200,), headers=auth)
+            if not connect_body:
+                await _request(
+                    http, "POST", f"{path}/connect", step="connect", ok=(200,), headers=auth
+                )
+                return
+            await _post_dropping_unknown(
+                http, f"{path}/connect", "connect", (200,), auth, connect_body, SESSION_FIELDS
+            )
 
         connecting = asyncio.create_task(connect())
         connection: Answerer | None = None

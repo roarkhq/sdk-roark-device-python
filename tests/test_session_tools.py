@@ -1,0 +1,251 @@
+"""Session tools and context: the device's tools and a prompt text go with each call."""
+
+from __future__ import annotations
+
+import logging
+
+import pytest
+from handshake import AGENT, API_KEY, CLIENT_TOKEN, SESSION
+from test_client import make_device
+
+from roark_device import Tool, ToolRegistry, join_device_session, mint_device_conversation
+from roark_device.signaling import MAX_CONTEXT_BYTES, fit_context
+from roark_device.tools import MAX_DEVICE_TOOLS, MAX_SESSION_TOOLS, ToolDefinitionError
+
+TOOLS = [
+    {
+        "name": "set_light",
+        "description": "Turn a light on or off.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "on": {"type": "boolean"},
+                "rooms": {"type": "array", "items": {"type": "string"}},
+            },
+            "required": ["name", "on"],
+        },
+        "changesData": True,
+        "timeoutMs": 5000,
+    }
+]
+
+
+def refusal(*fields: str) -> tuple[int, dict]:
+    keys = ", ".join(f"'{f}'" for f in fields)
+    return (
+        400,
+        {"code": "validation_error", "message": f"Unrecognized key(s) in object: {keys}"},
+    )
+
+
+# --- the entries ---------------------------------------------------------------------------------
+
+
+def test_a_session_entry_keeps_the_full_schema():
+    registry = ToolRegistry(max_tools=MAX_SESSION_TOOLS)
+
+    @registry.tool(timeout=2.5, changes_data=True)
+    async def set_light(name: str, rooms: list[str], level: int = 50) -> str:
+        """Set a light."""
+        return "ok"
+
+    [entry] = registry.session_entries()
+    assert entry["name"] == "set_light"
+    assert entry["description"] == "Set a light."
+    assert entry["changesData"] is True and entry["timeoutMs"] == 2500
+    props = entry["parameters"]["properties"]
+    assert props["rooms"]["type"] == "array"
+    assert props["level"]["type"] == "integer"
+    assert entry["parameters"] == registry.tools[0].parameters
+
+
+def test_session_entries_add_the_defaults_no_tool_overrides():
+    defaults = ToolRegistry()
+    defaults.include(
+        Tool("get_time", "Time.", {"type": "object", "properties": {}}, _ok, 5.0, False)
+    )
+    defaults.include(
+        Tool("get_weather", "Weather.", {"type": "object", "properties": {}}, _ok, 5.0, False)
+    )
+    registry = ToolRegistry(defaults=defaults, max_tools=MAX_SESSION_TOOLS)
+    registry.include(
+        Tool("get_weather", "Mine.", {"type": "object", "properties": {}}, _ok, 5.0, False)
+    )
+    names = [(e["name"], e["description"]) for e in registry.session_entries()]
+    assert names == [("get_weather", "Mine."), ("get_time", "Time.")]
+
+
+def test_the_registry_cap_follows_max_tools():
+    small = ToolRegistry()
+    for i in range(MAX_DEVICE_TOOLS):
+        small.include(_tool(i))
+    with pytest.raises(ToolDefinitionError, match=f"up to {MAX_SESSION_TOOLS} with session"):
+        small.include(_tool(99))
+    large = ToolRegistry(max_tools=MAX_SESSION_TOOLS)
+    for i in range(MAX_SESSION_TOOLS):
+        large.include(_tool(i))
+    with pytest.raises(ToolDefinitionError, match=f"at most {MAX_SESSION_TOOLS} tools,"):
+        large.include(_tool(99))
+
+
+def test_session_entries_stop_at_the_cap(caplog):
+    defaults = ToolRegistry()
+    defaults.include(_tool(1000))
+    registry = ToolRegistry(defaults=defaults, max_tools=MAX_SESSION_TOOLS)
+    for i in range(MAX_SESSION_TOOLS):
+        registry.include(_tool(i))
+    with caplog.at_level(logging.WARNING):
+        entries = registry.session_entries()
+    assert len(entries) == MAX_SESSION_TOOLS
+    assert "t1000" not in {e["name"] for e in entries}
+    assert any("left out" in r.getMessage() for r in caplog.records)
+
+
+def test_context_is_cut_to_the_limit_on_a_character_boundary():
+    assert fit_context("short") == "short"
+    text = "é" * MAX_CONTEXT_BYTES  # two bytes each
+    cut = fit_context(text)
+    assert len(cut.encode("utf-8")) <= MAX_CONTEXT_BYTES
+    assert cut == "é" * (MAX_CONTEXT_BYTES // 2)
+
+
+# --- mint and connect ----------------------------------------------------------------------------
+
+
+async def test_mint_carries_tools_and_context(api):
+    await mint_device_conversation(api.base_url, API_KEY, AGENT, tools=TOOLS, context="It is warm.")
+    body = api.first("mint").body
+    assert body["tools"] == TOOLS
+    assert body["context"] == "It is warm."
+
+
+async def test_mint_without_them_sends_neither(api):
+    await mint_device_conversation(api.base_url, API_KEY, AGENT)
+    assert "tools" not in api.first("mint").body
+    assert "context" not in api.first("mint").body
+
+
+async def test_an_api_without_them_gets_the_mint_again_without_them(api, caplog):
+    api.mint_responses = [refusal("tools", "context"), (201, None)]
+    with caplog.at_level(logging.INFO, logger="roark_device.signaling"):
+        conversation = await mint_device_conversation(
+            api.base_url, API_KEY, AGENT, timezone="Europe/Malta", tools=TOOLS, context="x"
+        )
+    assert conversation.id == SESSION
+    first, second = (c.body for c in api.calls if c.step == "mint")
+    assert "tools" in first and "context" in first
+    assert "tools" not in second and "context" not in second
+    assert second["timezone"] == "Europe/Malta"  # only the refused fields are dropped
+    [line] = [r for r in caplog.records if "does not take" in r.getMessage()]
+    assert line.levelno == logging.WARNING  # the agent goes without the device's tools
+
+
+async def test_fields_refused_one_after_another_are_each_dropped(api):
+    api.mint_responses = [refusal("context"), refusal("timezone"), (201, None)]
+    await mint_device_conversation(
+        api.base_url, API_KEY, AGENT, timezone="UTC", utc_offset_minutes=0, context="x"
+    )
+    bodies = [c.body for c in api.calls if c.step == "mint"]
+    assert len(bodies) == 3
+    assert "context" not in bodies[1] and "timezone" in bodies[1]
+    # The zone and the offset go together.
+    assert bodies[2] == {"modality": "voice", "channel": "device"}
+
+
+async def test_a_refusal_of_something_else_is_not_retried(api):
+    api.mint_responses = [refusal("modality")]
+    with pytest.raises(Exception, match="modality"):
+        await mint_device_conversation(api.base_url, API_KEY, AGENT, tools=TOOLS)
+    assert api.count("mint") == 1
+
+
+async def test_connect_carries_tools_and_context_when_given(api):
+    session = await join_device_session(
+        api.base_url, CLIENT_TOKEN, connection_factory=_factory(), tools=TOOLS, context="hi"
+    )
+    await session.end()
+    assert api.first("connect").body == {"tools": TOOLS, "context": "hi"}
+
+
+async def test_connect_without_them_has_no_body(api):
+    session = await join_device_session(api.base_url, CLIENT_TOKEN, connection_factory=_factory())
+    await session.end()
+    assert api.first("connect").body is None
+
+
+async def test_a_connect_refusing_them_is_sent_again_without(api):
+    api.connect_refusals = [refusal("context")]
+    session = await join_device_session(
+        api.base_url, CLIENT_TOKEN, connection_factory=_factory(), tools=TOOLS, context="hi"
+    )
+    await session.end()
+    bodies = [c.body for c in api.calls if c.step == "connect"]
+    assert bodies == [{"tools": TOOLS, "context": "hi"}, {"tools": TOOLS}]
+
+
+# --- the device ----------------------------------------------------------------------------------
+
+
+async def test_a_device_with_session_tools_sends_them_and_its_context(api):
+    calls = 0
+
+    async def snapshot() -> str:
+        nonlocal calls
+        calls += 1
+        return f"snapshot {calls}"
+
+    device = make_device(api, session_tools=True, context=snapshot)
+    assert device.registry.max_tools == MAX_SESSION_TOOLS
+
+    @device.tool
+    async def set_scene(scenes: list[str]) -> str:
+        """Set scenes."""
+        return "ok"
+
+    for _ in range(2):
+        session = await device.connect()
+        await session.end()
+    first, second = (c.body for c in api.calls if c.step == "mint")
+    names = [t["name"] for t in first["tools"]]
+    assert names[0] == "set_scene" and "get_time" in names  # built-ins ride along
+    assert first["tools"][0]["parameters"]["properties"]["scenes"]["type"] == "array"
+    assert (first["context"], second["context"]) == ("snapshot 1", "snapshot 2")
+
+
+async def test_a_device_without_session_tools_sends_no_tools(api):
+    device = make_device(api, context="fixed")
+    assert device.registry.max_tools == MAX_DEVICE_TOOLS
+    session = await device.connect()
+    await session.end()
+    body = api.first("mint").body
+    assert "tools" not in body and body["context"] == "fixed"
+
+
+async def test_a_failing_context_function_does_not_stop_the_call(api, caplog):
+    def broken() -> str:
+        raise RuntimeError("HA is down")
+
+    device = make_device(api, context=broken)
+    with caplog.at_level(logging.ERROR):
+        session = await device.connect()
+    await session.end()
+    assert "context" not in api.first("mint").body
+    assert any("context function failed" in r.getMessage() for r in caplog.records)
+
+
+# --- helpers -------------------------------------------------------------------------------------
+
+
+async def _ok(**_: object) -> str:
+    return "ok"
+
+
+def _tool(i: int) -> Tool:
+    return Tool(f"t{i}", "A tool.", {"type": "object", "properties": {}}, _ok, 5.0, False)
+
+
+def _factory():
+    from test_client import ScriptedConnection
+
+    return lambda ice: ScriptedConnection(ice)

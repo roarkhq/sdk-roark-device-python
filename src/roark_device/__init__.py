@@ -5,7 +5,7 @@ from roark_device.call import Call, CallResult, EndReason
 from roark_device.client import Backoff, DeviceState, RoarkDevice
 from roark_device.config import DeviceConfig, load_config
 from roark_device.errors import ConfigError, RoarkApiError, RoarkDeviceError, SessionJoinError
-from roark_device.events import AgentEvent, parse_agent_event
+from roark_device.events import AgentEvent, OtherEvent, parse_agent_event
 from roark_device.signaling import (
     DEFAULT_BASE_URL,
     DeviceConversation,
@@ -27,6 +27,7 @@ __all__ = [
     "DeviceSession",
     "DeviceState",
     "EndReason",
+    "OtherEvent",
     "Param",
     "RoarkApiError",
     "RoarkDevice",

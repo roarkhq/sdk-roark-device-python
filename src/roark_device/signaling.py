@@ -542,6 +542,13 @@ async def _settle(task: asyncio.Task[None]) -> None:
         await task
 
 
+def _raise_if_failed(connecting: asyncio.Task[None]) -> None:
+    if connecting.done() and not connecting.cancelled():
+        failure = connecting.exception()
+        if failure is not None:
+            raise failure
+
+
 async def _wait_for_offer(
     http: aiohttp.ClientSession,
     path: str,
@@ -551,23 +558,42 @@ async def _wait_for_offer(
     wait_secs: float,
     poll_secs: float,
 ) -> dict[str, Any]:
-    """Poll the session for the agent's offer, as the browser does."""
+    """Poll the session for the agent's offer, as the browser does.
+
+    A refused /connect ends the wait at once, even while a long-poll is held; no poll asks
+    to be held past the deadline."""
     deadline = time.monotonic() + wait_secs
-    while time.monotonic() < deadline:
-        if connecting.done() and not connecting.cancelled():
-            failure = connecting.exception()
-            if failure is not None:
-                raise failure
-        body = await _request(
-            http,
-            "GET",
-            path,
-            step="poll",
-            ok=(200,),
-            headers=auth,
-            params={"waitMs": str(OFFER_LONG_POLL_MS)},
+    while True:
+        _raise_if_failed(connecting)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        wait_ms = max(0, min(OFFER_LONG_POLL_MS, int(remaining * 1000)))
+        poll = asyncio.create_task(
+            _request(
+                http,
+                "GET",
+                path,
+                step="poll",
+                ok=(200,),
+                headers=auth,
+                params={"waitMs": str(wait_ms)},
+            )
         )
-        data = _data(body, "poll")
+        try:
+            while not poll.done():
+                waiting: set[asyncio.Task[Any]] = {poll}
+                if not connecting.done():
+                    waiting.add(connecting)
+                await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED)
+                if not poll.done():
+                    _raise_if_failed(connecting)  # /connect refused: no need to wait the poll out
+        except BaseException:
+            poll.cancel()
+            with contextlib.suppress(BaseException):
+                await poll
+            raise
+        data = _data(poll.result(), "poll")
         if data.get("status") in ("ENDED", "FAILED"):
             raise SessionJoinError(
                 f"the session {str(data.get('status')).lower()} before the agent offered"

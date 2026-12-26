@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import time
+
 import pytest
 from fakes import ANSWER_SDP, OFFER_SDP, FakeConnection
 from handshake import AGENT, API_KEY, CLIENT_TOKEN, SESSION, SESSION_TOKEN
@@ -204,3 +206,59 @@ def test_ice_servers_default_to_public_stun():
 )
 def test_retryable_depends_on_the_step(step, status, code, retryable):
     assert RoarkApiError("x", status=status, code=code, step=step).retryable is retryable
+
+
+# --- waiting for the offer ---------------------------------------------------------------
+
+
+def test_the_offer_poll_timings_are_pinned():
+    import roark_device.signaling as sig
+
+    assert sig.OFFER_POLL_SECS == 0.05
+    assert sig.OFFER_LONG_POLL_MS == 8000
+
+
+async def test_a_refused_connect_is_seen_while_a_long_poll_is_held(api):
+    api.hold_polls = True
+    api.never_offer = True
+    api.connect_refusals = [(409, {"code": "conflict", "message": "already connected"})]
+    started = time.monotonic()
+    with pytest.raises(RoarkApiError) as e:
+        await join_device_session(api.base_url, CLIENT_TOKEN, connection_factory=_factory([]))
+    assert e.value.status == 409
+    assert time.monotonic() - started < 1.5  # not the 8 s the poll is held
+    assert api.ended == 1
+
+
+async def test_no_poll_is_held_past_the_offer_deadline(api):
+    api.hold_polls = True
+    api.never_offer = True
+    started = time.monotonic()
+    with pytest.raises(SessionJoinError, match="no offer"):
+        await join_device_session(
+            api.base_url, CLIENT_TOKEN, connection_factory=_factory([]), offer_wait_secs=0.6
+        )
+    assert time.monotonic() - started < 1.5
+    waits = [int(c.query["waitMs"]) for c in api.calls if c.step == "poll"]
+    assert waits and all(w <= 600 for w in waits)
+
+
+async def test_the_status_poll_during_a_call_is_not_held(api):
+    session = await join_device_session(api.base_url, CLIENT_TOKEN, connection_factory=_factory([]))
+    before = len(api.calls)
+    assert await session.status() == "CONNECTED"
+    status_polls = [c for c in api.calls[before:] if c.step == "poll"]
+    assert status_polls and all("waitMs" not in c.query for c in status_polls)
+    await session.end()
+
+
+async def test_a_failed_open_closes_the_client_it_was_given(api):
+    from roark_device.signaling import new_http_client
+
+    api.open_response = (403, {"code": "forbidden", "message": "device sessions are off"})
+    http = new_http_client()
+    with pytest.raises(RoarkApiError):
+        await join_device_session(
+            api.base_url, CLIENT_TOKEN, connection_factory=_factory([]), http=http
+        )
+    assert http.closed

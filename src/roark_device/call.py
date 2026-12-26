@@ -53,7 +53,8 @@ WEBRTC_RATE = 48_000
 _WEBRTC_FRAME = WEBRTC_RATE * 20 // 1000
 # Microphones often hand audio over in blocks, not 20 ms at a time: a PipeWire graph at a
 # 2048-sample quantum delivers 128 ms of 16 kHz audio at once. The outgoing track holds up
-# to this much beyond what it owes its schedule, and drops the oldest past it...
+# to this much beyond what it owes its schedule (counting at most this much owed), and
+# drops the oldest past it...
 MIC_BUFFER_FRAMES = 15  # 300 ms
 # ...and, once the microphone is flowing, a frame that is due waits this long for late audio
 # instead of going out as silence. A gap longer than the buffered audio plus this still
@@ -155,7 +156,9 @@ def _mic_track_class() -> type:
 
         def push(self, frame: Pcm) -> None:
             self._queue.append(frame)
-            cap = MIC_BUFFER_FRAMES + self._behind()
+            # Room for what the track owes its schedule, but only so much: a consumer that
+            # cannot keep up even at MIC_CATCH_UP must not let the delay grow without end.
+            cap = MIC_BUFFER_FRAMES + min(self._behind(), MIC_BUFFER_FRAMES)
             while len(self._queue) > cap:
                 self._queue.popleft()
                 self.dropped += 1

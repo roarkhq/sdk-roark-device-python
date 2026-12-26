@@ -495,3 +495,49 @@ async def test_peer_left_on_a_real_pipecat_connection_logs_no_error():
         loguru_logger.remove(sink)
     assert call._reason == EndReason.AGENT_ENDED
     assert errors == []
+
+
+async def stall_then_catch_up(
+    track: Any, clock: FakeClock, *, stall: float, frames: int, cost: float = 0.0
+) -> list[float]:
+    """Live 20 ms frames throughout; the consumer stalls, then reads `frames` frames,
+    spending `cost` seconds on each. Returns when each frame went out."""
+    for i in range(int((stall + frames * 0.05 + 2) / 0.02)):
+        clock.at(i * 0.02, lambda: track.push(tone(0.02)))
+    clock.run_due()
+    await track.recv()
+    await clock.sleep(stall)
+    when = []
+    for _ in range(frames):
+        await track.recv()
+        when.append(clock.now)
+        if cost:
+            await clock.sleep(cost)
+    return when
+
+
+async def test_the_mic_track_catches_up_at_4x_real_time():
+    track, clock = fake_mic_track()
+    when = await stall_then_catch_up(track, clock, stall=0.25, frames=10)
+    track.stop()
+    gaps = [b - a for a, b in zip(when[1:], when[2:], strict=False)]
+    assert all(g == pytest.approx(0.005) for g in gaps)  # 20 ms / 4, not back to back
+
+
+async def test_a_stall_shorter_than_the_owed_credit_loses_nothing():
+    # 400 ms stalled: 20 frames queued, more than MIC_BUFFER_FRAMES, but all of it is owed.
+    track, clock = fake_mic_track()
+    await stall_then_catch_up(track, clock, stall=0.4, frames=60)
+    track.stop()
+    assert track.dropped == 0 and track._behind() <= 1
+
+
+async def test_a_consumer_slower_than_the_catch_up_cannot_grow_the_delay_without_end():
+    from roark_device.call import MIC_BUFFER_FRAMES
+
+    # 16 ms of work per frame: 4x catch-up cannot be met, so the owed frames only grow.
+    track, clock = fake_mic_track()
+    await stall_then_catch_up(track, clock, stall=0.4, frames=600, cost=0.016)
+    track.stop()
+    assert len(track._queue) <= 2 * MIC_BUFFER_FRAMES + 1
+    assert track.dropped > 0

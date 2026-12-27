@@ -175,6 +175,15 @@ def speech(secs: float) -> np.ndarray:
     return (np.sin(2 * np.pi * 220 * t) * 9000).astype(np.int16)
 
 
+@pytest.fixture(autouse=True)
+def _uncapped_ice():
+    """EdgeLink caps aioice's gather for the whole process; undo it so later tests see aioice."""
+    yield
+    from roark_device import signaling
+
+    signaling._uncap_ice_gather()
+
+
 @pytest.fixture
 async def edge():
     fake = FakeEdge()

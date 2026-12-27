@@ -59,11 +59,17 @@ logger = logging.getLogger(__name__)
 V = 1
 DATA_CHANNEL = "roark"
 PING_SECS = 15.0
+# Two pings in a row with no pong: the link is dead even if ICE has not noticed; recycle it.
+PONG_MISSES = 2
+# A ping this old with no pong at a wake: the wake does not wait for the edge, it falls back.
+PONG_STALE_SECS = 5.0
 # The edge closes a handshake that is not done in 30 s; the device gives up a little sooner.
 HANDSHAKE_TIMEOUT_SECS = 25.0
 CHANNEL_OPEN_SECS = 15.0
-# No wake_ack this long after the wake: the device ends the wake and falls back.
-WAKE_ACK_SECS = 1.5
+# No wake_ack this long after the wake: the device ends the wake and falls back. Alpha acks in
+# 0.7-0.9 s against an edge that itself may wait on customer-api; a false timeout costs a cold
+# fallback (~4 s), a true one only this wait. RoarkDevice(edge_wake_ack_secs=...).
+WAKE_ACK_SECS = 3.0
 # The detector's last this-much goes out with the wake (the edge trims leading silence).
 PRE_WAKE_SECS = 0.2
 # A wake frame that cannot be sent (the channel is closing) is tried once more after this.
@@ -72,8 +78,17 @@ WAKE_RETRY_SECS = 0.3
 END_WAIT_SECS = 2.0
 BACKOFF_INITIAL_SECS = 1.0
 BACKOFF_MAX_SECS = 60.0
-# A project not enabled for the edge (5.1 answered 403) is asked again this much later.
+# The backoff starts over only after a link has stayed up this long: an edge that accepts and
+# drops at once is retried on the growing backoff, not every second with a fresh token.
+STABLE_SECS = 60.0
+# A project not enabled for the edge (5.1 answered 403) is asked again this much later, and a
+# device the edge refused (forbidden) this much later; each randomised by +-20%, so a fleet
+# refused together does not retry together.
 NOT_ENABLED_RETRY_SECS = 600.0
+FORBIDDEN_RETRY_SECS = 3600.0
+RETRY_JITTER = 0.2
+# Repeated connect failures are logged at warning level this often at most (debug otherwise).
+BACKOFF_LOG_SECS = 300.0
 _FRAME_SECS = 0.02
 _RTP_RATE = 48_000
 _RTP_FRAME = _RTP_RATE * 20 // 1000
@@ -90,6 +105,12 @@ _ENDED = {
 }
 # wake_rejected reasons the fallback cannot help with: the user is told (error tone) instead.
 NO_FALLBACK_REJECTIONS = ("forbidden", "slot_limit")
+# reconnect{reason}: the edge asks for a fresh connection; close{reason}: it ends this device's.
+RECONNECT_REASONS = ("drain", "turn_refresh", "max_age")
+CLOSE_REASONS = ("revoked", "forbidden", "replaced")
+
+Clock = Callable[[], float]
+Sleep = Callable[[float], Awaitable[None]]
 
 
 # --- the connection token ---------------------------------------------------------------------
@@ -154,33 +175,51 @@ async def claim_connection(
             await client.close()
 
 
+def _device_id_files() -> list[Path]:
+    """Where the device id is kept, most preferred first: a writable state directory."""
+    files: list[Path] = []
+    if os.environ.get("ROARK_DEVICE_ID_FILE"):
+        files.append(Path(os.environ["ROARK_DEVICE_ID_FILE"]))
+    state = os.environ.get("STATE_DIRECTORY")  # systemd's StateDirectory= (first of a list)
+    if state:
+        files.append(Path(state.split(":")[0]) / "device-id")
+    home_state = os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state"
+    files.append(Path(home_state) / "roark-device" / "device-id")
+    cache = os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache"
+    files.append(Path(cache) / "roark-device" / "device-id")  # a read-only home's last resort
+    return files
+
+
 def default_device_id(path: str | os.PathLike[str] | None = None) -> str:
     """A stable id for this device, generated once and kept in a file.
 
-    The edge allows one connection per (project, device id): a second claim replaces the first.
-    The id is not derived from the hardware. ``ROARK_DEVICE_ID`` overrides it, and
-    ``ROARK_DEVICE_ID_FILE`` moves the file (default ``~/.config/roark-device/device-id``).
+    The edge allows one connection per (project, device id): a second claim replaces the first,
+    so the id must survive restarts. It is not derived from the hardware. ``ROARK_DEVICE_ID``
+    sets it. Otherwise it is kept in ``ROARK_DEVICE_ID_FILE``, else systemd's
+    ``$STATE_DIRECTORY/device-id``, else ``$XDG_STATE_HOME/roark-device/device-id`` (default
+    ``~/.local/state``), else under ``$XDG_CACHE_HOME`` when the others cannot be written.
     """
     env = os.environ.get("ROARK_DEVICE_ID")
     if env:
         return env
-    file = Path(
-        path
-        or os.environ.get("ROARK_DEVICE_ID_FILE")
-        or Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
-        / "roark-device"
-        / "device-id"
-    )
-    with contextlib.suppress(OSError):
-        text = file.read_text().strip()
-        if text:
-            return text
+    files = [Path(path)] if path else _device_id_files()
+    for file in files:
+        with contextlib.suppress(OSError):
+            text = file.read_text().strip()
+            if text:
+                return text
     new = str(uuid.uuid4())
-    try:
-        file.parent.mkdir(parents=True, exist_ok=True)
-        file.write_text(new + "\n")
-    except OSError as e:
-        logger.warning("Could not keep the device id in %s (%s); it changes each run", file, e)
+    for file in files:
+        try:
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text(new + "\n")
+            return new
+        except OSError as e:
+            logger.debug("Could not keep the device id in %s (%s)", file, e)
+    logger.warning(
+        "Could not keep the device id in %s; it changes each run (set ROARK_DEVICE_ID)",
+        ", ".join(str(f) for f in files),
+    )
     return new
 
 
@@ -281,6 +320,7 @@ class EdgeLink:
 
     ``status`` is what a wake would find: ``connected``, ``connecting`` (first connect),
     ``reconnecting:<drain|turn_refresh|max_age|backoff>``, ``not_enabled`` or ``closed:<reason>``.
+    ``on_change(connected)`` is called at each change of status.
     """
 
     def __init__(
@@ -289,10 +329,20 @@ class EdgeLink:
         *,
         device_id: str,
         rng: random.Random | None = None,
+        clock: Clock = time.monotonic,
+        sleep: Sleep = asyncio.sleep,
+        ping_secs: float = PING_SECS,
+        stable_secs: float = STABLE_SECS,
+        on_change: Callable[[bool], None] | None = None,
     ) -> None:
         self._tickets = tickets
         self.device_id = device_id
         self._rng = rng or random.Random()
+        self._clock = clock
+        self._sleep_for = sleep
+        self.ping_secs = ping_secs
+        self.stable_secs = stable_secs
+        self.on_change = on_change
         self.status = "connecting"
         self.connection_id: str | None = None
         self.pc: Any = None
@@ -301,10 +351,14 @@ class EdgeLink:
         self._stopping = asyncio.Event()
         self._down = asyncio.Event()  # this connection is over
         self._down_reason = ""
-        self._reconnect_after: float | None = None
+        self._reconnect: tuple[float, str] | None = None  # (when, why): the edge's reconnect
         self.conversation: EdgeConversation | None = None
-        self.connected_at: float | None = None
+        self.connected_at: float | None = None  # when the current connection came up
+        self._unanswered = 0  # pings since the last pong
+        self._ping_at: float | None = None
         self._tasks: list[asyncio.Task[Any]] = []
+        self._failures = 0
+        self._failure_logged_at: float | None = None
 
     @property
     def connected(self) -> bool:
@@ -312,6 +366,16 @@ class EdgeLink:
             self.status == "connected"
             and self._channel is not None
             and self._channel.readyState == "open"
+            and not self.unresponsive
+        )
+
+    @property
+    def unresponsive(self) -> bool:
+        """The last ping has gone unanswered for PONG_STALE_SECS: the edge is not there."""
+        return (
+            self._unanswered > 0
+            and self._ping_at is not None
+            and self._clock() - self._ping_at > min(PONG_STALE_SECS, self.ping_secs)
         )
 
     @property
@@ -319,12 +383,19 @@ class EdgeLink:
         """Why a wake now cannot use the edge (``fallbackReason``)."""
         if self.status.startswith("reconnecting:") or self.status == "not_enabled":
             return "edge_" + self.status  # edge_reconnecting:<why>, edge_not_enabled
+        if self.status == "connected" and self.unresponsive:
+            return "edge_unresponsive"
         return "edge_not_connected"
 
     def stop(self) -> None:
         self._stopping.set()
-        self._down_reason = self._down_reason or "stopped"
-        self._down.set()
+        self._go_down("stopped")
+
+    def recycle(self, why: str) -> None:
+        """Drop this connection and make a fresh one (an edge that stopped answering)."""
+        if self.status == "connected":
+            logger.warning("Edge link recycled: %s", why)
+            self._go_down(why)
 
     def send(self, message: dict[str, Any]) -> bool:
         channel = self._channel
@@ -339,15 +410,16 @@ class EdgeLink:
 
     async def run(self) -> None:
         attempt = 0
+        drained = False  # the last connect was refused as draining
         while not self._stopping.is_set():
             try:
                 ticket = await self._ticket()
             except EdgeNotEnabledError as e:
-                self.status = "not_enabled"
+                self._set_status("not_enabled")
                 logger.warning(
                     "The edge is not enabled for this project (%s); calls use the usual path", e
                 )
-                await self._sleep(NOT_ENABLED_RETRY_SECS)
+                await self._sleep(self._jitter(NOT_ENABLED_RETRY_SECS))
                 continue
             except Exception as e:
                 attempt += 1
@@ -355,75 +427,127 @@ class EdgeLink:
                 continue
             try:
                 await self._connect(ticket)
-            except EdgeError as e:
+            except BaseException as e:
                 await self._teardown()
-                if e.code == "forbidden":
-                    self.status = "closed:forbidden"
-                    logger.error(
-                        "The edge refused this device (forbidden); calls use the usual path"
-                    )
-                    return
+                if not isinstance(e, Exception):
+                    raise  # cancelled: torn down, nothing leaks
+                if isinstance(e, EdgeError) and e.code == "forbidden":
+                    await self._refused("forbidden")
+                    continue
+                if isinstance(e, EdgeError) and e.code == "draining" and not drained:
+                    drained = True
+                    continue  # at once, once: the ALB picks another task
                 attempt += 1
-                if e.code == "draining":
-                    continue  # at once: the ALB picks another task
-                await self._backoff(attempt, str(e))
+                await self._backoff(attempt, str(e) if isinstance(e, EdgeError) else repr(e))
                 continue
-            except Exception as e:
-                await self._teardown()
-                attempt += 1
-                await self._backoff(attempt, f"{type(e).__name__}: {e}")
-                continue
-            attempt = 0
-            self.status = "connected"
-            logger.info(
-                "Edge connected (%s, %.1f s)",
-                self.connection_id,
-                time.monotonic() - (self.connected_at or 0),
-            )
+            drained = False
+            self.connected_at = self._clock()
+            self._failures = 0
+            self._set_status("connected")
+            logger.info("Edge connected (%s)", self.connection_id)
             await self._down.wait()
             reason = self._down_reason
+            if self._clock() - self.connected_at >= self.stable_secs:
+                attempt = 0  # it held: a later failure starts the backoff over
             await self._teardown()
             if self._stopping.is_set():
                 break
-            if reason in ("revoked", "forbidden", "replaced"):
-                self.status = f"closed:{reason}"
-                logger.warning(
-                    "The edge closed this device's connection (%s); calls use the usual path",
-                    reason,
-                )
-                return
-            if reason in ("drain", "turn_refresh", "max_age"):
-                self.status = f"reconnecting:{reason}"
-                delay = self._reconnect_after or 0.0
-                logger.info("Edge asks to reconnect (%s) in %.1f s", reason, delay)
-                await self._sleep(delay)
-            else:
-                attempt += 1
-                await self._backoff(attempt, reason or "connection lost")
-        self.status = "closed:stopped"
+            if reason in CLOSE_REASONS:
+                await self._refused(reason)
+                continue
+            if reason in RECONNECT_REASONS:
+                self._set_status(f"reconnecting:{reason}")
+                logger.info("Edge asks to reconnect (%s)", reason)
+                continue  # its after_ms has passed, the old link up meanwhile
+            attempt += 1
+            await self._backoff(attempt, reason or "connection lost")
+        self._set_status("closed:stopped")
+
+    def _set_status(self, status: str) -> None:
+        if status == self.status:
+            return
+        self.status = status
+        if self.on_change is not None:
+            try:
+                self.on_change(status == "connected")
+            except Exception:
+                logger.exception("Edge on_change callback failed")
+
+    def _go_down(self, reason: str) -> None:
+        """The one way a connection ends: every cause comes here, and a conversation is told."""
+        if self._down.is_set():
+            return
+        self._down_reason = reason
+        self._down.set()
+        if reason in RECONNECT_REASONS:
+            self._set_status(f"reconnecting:{reason}")
+        elif reason in CLOSE_REASONS:
+            self._set_status(f"closed:{reason}")
+        elif reason == "stopped":
+            self._set_status("closed:stopped")
+        else:
+            self._set_status("reconnecting:backoff")
+        if self.conversation is not None:
+            self.conversation.on_link_lost(reason)
+
+    async def _refused(self, reason: str) -> None:
+        """Refused by the edge (forbidden, revoked, replaced): asked again only much later."""
+        self._set_status(f"closed:{reason}")
+        logger.error(
+            "The edge refused this device (%s); calls use the usual path, and the edge is "
+            "asked again in about an hour",
+            reason,
+        )
+        await self._sleep(self._jitter(FORBIDDEN_RETRY_SECS))
+
+    def _jitter(self, secs: float) -> float:
+        return secs * self._rng.uniform(1 - RETRY_JITTER, 1 + RETRY_JITTER)
 
     async def _ticket(self) -> EdgeTicket:
         value = self._tickets()
         return await value if inspect.isawaitable(value) else value
 
     async def _sleep(self, secs: float) -> None:
-        with contextlib.suppress(TimeoutError):
-            await asyncio.wait_for(self._stopping.wait(), secs)
+        """Sleep, or less if stop() comes first."""
+        if self._stopping.is_set():
+            return
+        sleeper = asyncio.ensure_future(self._sleep_for(secs))
+        stopper = asyncio.ensure_future(self._stopping.wait())
+        try:
+            await asyncio.wait((sleeper, stopper), return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in (sleeper, stopper):
+                task.cancel()
+                with contextlib.suppress(BaseException):
+                    await task
 
     async def _backoff(self, attempt: int, why: str) -> None:
-        self.status = "reconnecting:backoff"
+        self._set_status("reconnecting:backoff")
         cap = min(BACKOFF_MAX_SECS, BACKOFF_INITIAL_SECS * 2 ** (attempt - 1))
         delay = self._rng.uniform(cap / 2, cap)
-        logger.warning("Edge connect failed (%s); trying again in %.1f s", why, delay)
+        self._failures += 1
+        now = self._clock()
+        if self._failure_logged_at is None or now - self._failure_logged_at >= BACKOFF_LOG_SECS:
+            self._failure_logged_at = now
+            logger.warning(
+                "Edge connect failed (%s); trying again in %.1f s (%d failures in a row)",
+                why,
+                delay,
+                self._failures,
+            )
+        else:
+            logger.debug("Edge connect failed (%s); trying again in %.1f s", why, delay)
         await self._sleep(delay)
 
     async def _connect(self, ticket: EdgeTicket) -> None:
         from aiortc import RTCConfiguration, RTCIceServer, RTCPeerConnection, RTCSessionDescription
 
-        self.connected_at = time.monotonic()
+        started = self._clock()
         self._down.clear()
         self._down_reason = ""
-        self._reconnect_after = None
+        self._reconnect = None
+        self._unanswered = 0
+        self._ping_at = None
         cap_ice_gather()
         servers = [
             RTCIceServer(urls=s["urls"], username=s.get("username"), credential=s.get("credential"))
@@ -438,7 +562,7 @@ class EdgeLink:
         opened = asyncio.Event()
         channel.on("open", opened.set)
         channel.on("message", self._on_message)
-        channel.on("close", lambda: self._lost("data channel closed"))
+        channel.on("close", lambda: self._lost(channel, "data channel closed"))
 
         @pc.on("track")
         def on_track(track: Any) -> None:
@@ -448,8 +572,8 @@ class EdgeLink:
 
         @pc.on("connectionstatechange")
         async def on_state() -> None:
-            if pc.connectionState in ("failed", "closed"):
-                self._lost(f"peer connection {pc.connectionState}")
+            if pc.connectionState in ("failed", "closed") and self.pc is pc:
+                self._go_down(f"peer connection {pc.connectionState}")
 
         offer = await pc.createOffer()
         await pc.setLocalDescription(offer)  # gathers every candidate: no trickle
@@ -484,6 +608,7 @@ class EdgeLink:
                 await asyncio.wait_for(opened.wait(), CHANNEL_OPEN_SECS)
         self._channel = channel
         self._tasks.append(asyncio.create_task(self._ping(), name="roark-edge-ping"))
+        logger.debug("Edge handshake took %.1f s", self._clock() - started)
 
     async def _frame(self, ws: aiohttp.ClientWebSocketResponse) -> dict[str, Any]:
         msg = await ws.receive()
@@ -510,37 +635,52 @@ class EdgeLink:
             raise EdgeError(names.get(code or 0, "closed"), str(msg.extra or ""), close=code)
         raise EdgeError("bad_frame", f"{msg.type}")
 
-    def _lost(self, why: str) -> None:
-        if not self._down.is_set():
-            self._down_reason = self._down_reason or why
-            self._down.set()
-            if self.conversation is not None:
-                self.conversation.on_link_lost(why)
+    def _lost(self, channel: Any, why: str) -> None:
+        if channel is self._channel:
+            self._go_down(why)
 
     async def _teardown(self) -> None:
-        self.status = "reconnecting:backoff" if not self._stopping.is_set() else "closed:stopped"
         channel, self._channel = self._channel, None
-        for task in self._tasks:
-            task.cancel()
-        for task in self._tasks:
-            with contextlib.suppress(BaseException):
-                await task
-        self._tasks = []
+        tasks, self._tasks = self._tasks, []
+        current = asyncio.current_task()
+        for task in tasks:
+            if task is not current:
+                task.cancel()
+        for task in tasks:
+            if task is not current:
+                with contextlib.suppress(BaseException):
+                    await task
         if self.mic is not None:
             with contextlib.suppress(Exception):
                 self.mic.stop()
         if channel is not None:
             with contextlib.suppress(Exception):
                 channel.close()
-        if self.pc is not None:
-            with contextlib.suppress(Exception):
-                await asyncio.wait_for(self.pc.close(), 5.0)
-        self.pc = None
+        pc, self.pc = self.pc, None
+        if pc is not None:
+            with contextlib.suppress(BaseException):
+                await asyncio.wait_for(pc.close(), 5.0)
 
     async def _ping(self) -> None:
         while True:
+            if self._unanswered >= PONG_MISSES:
+                self._go_down(f"no pong to {self._unanswered} pings")
+                return
+            self._unanswered += 1
+            self._ping_at = self._clock()
             self.send({"type": "ping", "ts": int(time.time() * 1000)})
-            await asyncio.sleep(PING_SECS)
+            await self._sleep_for(self.ping_secs)
+
+    async def _reconnect_later(self, after: float, reason: str) -> None:
+        """The edge's reconnect: the old link stays up for after_ms, so wakes meanwhile still use
+        it, and past a conversation the edge has taken. A wake not yet acked then falls back."""
+        await self._sleep_for(after)
+        while not self._down.is_set():
+            conv = self.conversation
+            if conv is None or conv.session is None:
+                break
+            await self._sleep_for(0.25)
+        self._go_down(reason)
 
     def _on_message(self, raw: Any) -> None:
         if isinstance(raw, bytes):
@@ -553,18 +693,25 @@ class EdgeLink:
             return
         kind = data["type"]
         if kind == "pong":
+            self._unanswered = 0
             return
         if kind == "reconnect":
             after = data.get("after_ms")
-            self._reconnect_after = (after / 1000.0) if isinstance(after, int | float) else 0.0
-            self._down_reason = str(data.get("reason") or "drain")
-            self._down.set()  # only sent while idle
+            secs = max(0.0, after / 1000.0) if isinstance(after, int | float) else 0.0
+            reason = str(data.get("reason") or "drain")
+            if reason not in RECONNECT_REASONS:
+                reason = "drain"
+            if self._reconnect is None:
+                self._reconnect = (self._clock() + secs, reason)
+                logger.info("Edge asks to reconnect (%s) in %.1f s", reason, secs)
+                self._tasks.append(
+                    asyncio.create_task(
+                        self._reconnect_later(secs, reason), name="roark-edge-reconnect"
+                    )
+                )
             return
         if kind == "close":
-            self._down_reason = str(data.get("reason") or "closed")
-            self._down.set()
-            if self.conversation is not None:
-                self.conversation.on_link_lost(self._down_reason)
+            self._go_down(str(data.get("reason") or "closed"))
             return
         if self.conversation is not None:
             self.conversation.on_frame(data)
@@ -619,6 +766,9 @@ class EdgeConversation:
         max_call_secs: float,
         stop_phrases: Sequence[str],
         speech_dbfs: float = SPEECH_DBFS,
+        wake_ack_secs: float = WAKE_ACK_SECS,
+        end_wait_secs: float = END_WAIT_SECS,
+        clock: Clock = time.monotonic,
     ) -> None:
         self.link = link
         self.audio = audio
@@ -630,6 +780,9 @@ class EdgeConversation:
         self.max_call_secs = max_call_secs
         self.stop_phrases = list(stop_phrases)
         self.speech_dbfs = speech_dbfs
+        self.wake_ack_secs = wake_ack_secs
+        self.end_wait_secs = end_wait_secs
+        self._clock = clock
         self.wake_id = str(uuid.uuid4())
         self.session: EdgeSession | None = None
         self.t_wake = 0.0
@@ -642,6 +795,9 @@ class EdgeConversation:
         self._detail: str | None = None
         self._rejected: dict[str, Any] | None = None
         self._pending_reason: str | None = None  # the device's own end, until the edge confirms
+        self._woken = False  # the wake has gone out
+        self._lost: str | None = None  # the link went down under this conversation
+        self._fallback: str | None = None  # ... and the fallback reason it gave then
         self._last_activity = 0.0
         self._listener = ToolCallListener(tools, self._send_tool_result)
         self._heard: collections.deque[Pcm] | None = collections.deque(maxlen=int(10 / _FRAME_SECS))
@@ -653,7 +809,7 @@ class EdgeConversation:
         kind = data["type"]
         wake_id = data.get("wakeId")
         if kind == "wake_ack" and wake_id == self.wake_id:
-            self.t_acked = time.monotonic()
+            self.t_acked = self._clock()
             self.session = EdgeSession(
                 str(data.get("sessionId") or data.get("conversationId") or self.wake_id),
                 data.get("conversationId"),
@@ -663,7 +819,8 @@ class EdgeConversation:
             self._rejected = data
             self._acked.set()
         elif kind == "conversation_started" and wake_id == self.wake_id:
-            self.t_started = time.monotonic()
+            self.t_started = self._clock()
+            self._touch()  # the agent is live: silence counts from here
             logger.info(
                 "Edge conversation %s started %.0f ms after the wake",
                 data.get("conversationId"),
@@ -689,13 +846,16 @@ class EdgeConversation:
         pcm, rate = frame_to_mono(frame)
         if pcm.size and is_audible(pcm):
             if self.t_first_audio is None:
-                self.t_first_audio = time.monotonic()
+                self.t_first_audio = self._clock()
             self._touch()
         self.audio.play(pcm, rate)
 
     def on_link_lost(self, why: str) -> None:
+        if self._lost is None:
+            self._lost = why
+            self._fallback = self.link.fallback_reason
         if not self._acked.is_set():
-            self._acked.set()  # a waiting wake falls back
+            self._acked.set()  # a waiting wake falls back at once
         self._finish(EndReason.CONNECTION_LOST, why)
 
     # --- the conversation ---
@@ -711,8 +871,16 @@ class EdgeConversation:
     ) -> CallResult:
         """Wake, hold the conversation to its end. Raises EdgeFallbackError when the edge does not
         take the wake (the caller runs the usual path), EdgeRefusedError when it must not."""
-        self.t_wake = time.monotonic()
+        self.t_wake = self._clock()
         self._touch()
+        if self._done.is_set():
+            # Stopped before the wake went out (stop() or end_call() while the context was
+            # fetched): nothing is sent, so the edge starts nothing.
+            return self._result()
+        if self.link.unresponsive or not self.link.connected:
+            reason = self.link.fallback_reason
+            self.link.recycle(reason)
+            raise EdgeFallbackError(reason, list(pre_wake))
         self.link.conversation = self
         wake: dict[str, Any] = {
             "type": "wake",
@@ -733,54 +901,86 @@ class EdgeConversation:
         try:
             # The wake and the mic in the same tick: the edge buffers until the agent is live.
             sent = self.link.send(wake)
+            self._woken = sent
             mic.open(pre_wake)
-            self._tasks.append(
-                asyncio.create_task(self._send_microphone(mic), name="roark-edge-mic")
-            )
+            pump = asyncio.create_task(self._send_microphone(mic), name="roark-edge-mic")
+            pump.add_done_callback(self._pump_done)
+            self._tasks.append(pump)
             if not sent:
                 await asyncio.sleep(WAKE_RETRY_SECS)
-                if not self.link.send(wake):
-                    raise EdgeFallbackError("edge_error", self._take_heard())
+                if self._done.is_set() and self._lost is None:
+                    return self._result()  # stopped meanwhile: nothing went out
+                if self._done.is_set() or not self.link.send(wake):
+                    raise EdgeFallbackError(self._fallback or "edge_error", self._take_heard())
+                self._woken = True
             try:
-                await asyncio.wait_for(self._acked.wait(), WAKE_ACK_SECS)
+                await asyncio.wait_for(self._acked.wait(), self.wake_ack_secs)
             except TimeoutError:
                 self.link.send({"type": "end", "wakeId": self.wake_id})
+                self._woken = False
+                # A link that does not answer a wake is not trusted with the next: a fresh one.
+                self.link.recycle("wake_timeout")
                 raise EdgeFallbackError("wake_timeout", self._take_heard()) from None
             if self._rejected is not None:
+                self._woken = False
                 reason = str(self._rejected.get("reason") or "unavailable")
                 if reason in NO_FALLBACK_REJECTIONS:
                     raise EdgeRefusedError(reason)
                 raise EdgeFallbackError(f"wake_rejected:{reason}", self._take_heard())
-            if self._done.is_set() and self.session is None:
-                raise EdgeFallbackError("edge_not_connected", self._take_heard())
+            if self.session is None:
+                if self._lost is not None:
+                    # The link went down under the wake (a reconnect, a close, lost).
+                    self._woken = False
+                    raise EdgeFallbackError(
+                        self._fallback or "edge_not_connected", self._take_heard()
+                    )
+                return self._result()  # stopped while waiting for the ack
             self._heard = None  # the edge has it now
             logger.info(
                 "Edge took the wake (conversation %s) in %.0f ms",
-                self.session.conversation_id if self.session else None,
+                self.session.conversation_id,
                 1000 * ((self.t_acked or self.t_wake) - self.t_wake),
             )
-            if self.on_acked is not None and self.session is not None:
+            if self.on_acked is not None:
                 await self.on_acked(self.session)
             self._tasks.append(asyncio.create_task(self._watch(), name="roark-edge-watch"))
             await self._done.wait()
             if self._reason == EndReason.AGENT_ENDED:
-                deadline = time.monotonic() + 4.0
-                while self.audio.is_playing and time.monotonic() < deadline:
+                deadline = self._clock() + 4.0
+                while self.audio.is_playing and self._clock() < deadline:
                     await asyncio.sleep(0.05)
         finally:
+            if self._woken and not self._done.is_set():
+                # Cancelled mid-conversation: tell the edge, or it ends it as peer_disconnected.
+                self.link.send({"type": "end", "wakeId": self.wake_id, "reason": "user_end"})
             await self._close()
+        return self._result()
+
+    def _result(self) -> CallResult:
         return CallResult(
             reason=self._reason or EndReason.ERROR,
             session_id=self.session.session_id if self.session else self.wake_id,
-            duration_secs=time.monotonic() - self.t_wake,
+            duration_secs=self._clock() - self.t_wake,
             connected=self.session is not None,
             detail=self._detail,
             conversation_id=self.session.conversation_id if self.session else None,
         )
 
+    def _pump_done(self, task: asyncio.Task[Any]) -> None:
+        if task.cancelled() or self._done.is_set():
+            return
+        error = task.exception()
+        logger.error("The microphone failed during the edge call: %r", error)
+        self.stop(EndReason.ERROR)
+
     def stop(self, reason: str = EndReason.STOPPED) -> None:
         """End it from the device side (``end``); the edge confirms with conversation_ended."""
         if self._done.is_set():
+            return
+        if not self._woken:
+            # Nothing has gone to the edge: end here, and send nothing.
+            self._acked.set()
+            self._finish(reason, None)
             return
         self.link.send(
             {
@@ -789,12 +989,16 @@ class EdgeConversation:
                 "reason": "stop_phrase" if reason == EndReason.STOP_PHRASE else "user_end",
             }
         )
-        self.link.mic.close()  # the edge stops forwarding at once; so does the device
+        if self.link.mic is not None:
+            self.link.mic.close()  # the edge stops forwarding at once; so does the device
         if not self._acked.is_set():
+            # Not acked yet: no conversation for the edge to confirm the end of.
             self._acked.set()
+            self._finish(reason, None)
+            return
         if self._pending_reason is None:
             self._pending_reason = reason
-            asyncio.get_running_loop().call_later(END_WAIT_SECS, self._finish, reason, None)
+            asyncio.get_running_loop().call_later(self.end_wait_secs, self._finish, reason, None)
 
     def _finish(self, reason: str, detail: str | None) -> None:
         if self._reason is None:
@@ -806,7 +1010,8 @@ class EdgeConversation:
         self._done.set()
 
     async def _close(self) -> None:
-        self.link.mic.close()
+        if self.link.mic is not None:
+            self.link.mic.close()
         if self.link.conversation is self:
             self.link.conversation = None
         for task in self._tasks:
@@ -824,7 +1029,7 @@ class EdgeConversation:
             )
 
     def _touch(self) -> None:
-        self._last_activity = time.monotonic()
+        self._last_activity = self._clock()
 
     def _keep(self, frame: Pcm) -> None:
         if self._heard is not None:
@@ -838,12 +1043,13 @@ class EdgeConversation:
         quiet = None
         while True:
             frame = await self.audio.read()
-            self._keep(frame)
             if self.half_duplex and self.audio.is_playing:
                 if quiet is None:
                     quiet = frame * 0
+                self._keep(quiet)  # as SpeechBuffer does: the wake tone's bleed is not speech
                 mic.push(quiet)
                 continue
+            self._keep(frame)
             if dbfs(frame) > self.speech_dbfs:
                 self._touch()
             mic.push(frame)
@@ -851,11 +1057,11 @@ class EdgeConversation:
     async def _watch(self) -> None:
         while not self._done.is_set():
             await asyncio.sleep(0.25)
-            now = time.monotonic()
+            now = self._clock()
             if now - self.t_wake > self.max_call_secs:
                 self.stop(EndReason.MAX_DURATION)
-            elif self.audio.is_playing:
-                self._touch()
+            elif self.audio.is_playing or self.t_started is None:
+                self._touch()  # the agent speaking, or not live yet: not silence
             elif now - self._last_activity > self.silence_timeout_secs:
                 self.stop(EndReason.SILENCE_TIMEOUT)
 

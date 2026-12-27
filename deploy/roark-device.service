@@ -40,6 +40,9 @@ NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=read-only
 ReadWritePaths=/home/pi/.cache
+# Persistent mode keeps the device id in /var/lib/roark-device ($STATE_DIRECTORY), so it
+# survives restarts under ProtectHome.
+StateDirectory=roark-device
 PrivateTmp=true
 
 [Install]

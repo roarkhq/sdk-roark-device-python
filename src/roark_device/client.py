@@ -692,6 +692,8 @@ class RoarkDevice:
                 return await claim_connection(self.base_url, self.api_key, self.agent_id, device_id)
 
         self._edge = EdgeLink(tickets, device_id=device_id, on_change=self._on_edge_change)
+        if self.session_tools:
+            self._edge.tools_source = self.registry.session_entries
         self._edge_task = asyncio.create_task(self._edge.run(), name="roark-edge")
 
     def _on_edge_change(self, connected: bool) -> None:

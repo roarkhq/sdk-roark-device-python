@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import fractions
+import hashlib
 import json
 import random
 import time
@@ -92,6 +93,9 @@ class FakeEdge:
         self.connects = 0
         self.answer_pings = True
         self.refuse_code: int | None = None  # close the socket with this after the hello
+        self.features: list[str] = []  # what welcome advertises
+        self.configs: list[tuple[str, bool]] = []  # (toolsHash, whether it matched the bytes)
+        self.held: str | None = None  # the tools hash this connection holds
         self._tasks: set[asyncio.Task[Any]] = set()
         self.runner: web.AppRunner | None = None
         self.url = ""
@@ -134,7 +138,11 @@ class FakeEdge:
         if self.refuse_code is not None:
             await ws.close(code=self.refuse_code)
             return ws
-        await ws.send_json({"type": "welcome", "v": 1, "deviceConnectionId": f"dc_{self.connects}"})
+        welcome = {"type": "welcome", "v": 1, "deviceConnectionId": f"dc_{self.connects}"}
+        if self.features:
+            welcome["features"] = self.features
+        await ws.send_json(welcome)
+        self.held = None  # a fresh association holds no tools
         offer = json.loads((await ws.receive()).data)
         pc = RTCPeerConnection(RTCConfiguration(iceServers=[]))
         self.pcs.append(pc)
@@ -149,6 +157,13 @@ class FakeEdge:
             def on_message(raw: str) -> None:
                 data = json.loads(raw)
                 self.frames.append(data)
+                if data.get("type") == "device_config":
+                    # The hash is over the exact bytes of the tools array as received.
+                    array = raw[raw.index('"tools":') + len('"tools":') : -1]
+                    digest = hashlib.sha256(array.encode()).hexdigest()
+                    self.configs.append((data["toolsHash"], digest == data["toolsHash"]))
+                    self.held = data["toolsHash"]
+                    return
                 if data.get("type") == "ping":
                     if self.answer_pings:
                         channel.send(json.dumps({"v": 1, "type": "pong", "ts": data.get("ts")}))
@@ -207,7 +222,10 @@ async def edge():
 
 
 async def connected_link(
-    edge: FakeEdge, tickets: list[str] | None = None, **options: Any
+    edge: FakeEdge,
+    tickets: list[str] | None = None,
+    tools: list[dict[str, Any]] | None = None,
+    **options: Any,
 ) -> tuple[EdgeLink, asyncio.Task[None]]:
     issued = tickets if tickets is not None else []
 
@@ -216,6 +234,8 @@ async def connected_link(
         return EdgeTicket(issued[-1], edge.url, [])
 
     link = EdgeLink(ticket, device_id="dev-1", **options)
+    if tools is not None:
+        link.tools_source = lambda: tools
     task = asyncio.create_task(link.run())
     for _ in range(200):
         if link.connected:
@@ -946,3 +966,115 @@ async def test_a_warm_session_is_held_only_while_the_link_is_down():
     device._on_edge_change(False)  # the link went down while idle: warm one now
     await asyncio.wait_for(opened.wait(), 2)
     await device._drop_warm()
+
+
+TOOLS = [
+    {
+        "name": "set_light",
+        "description": "Turn the light on or off",
+        "parameters": {"type": "object"},
+    }
+]
+
+
+def acking(edge: FakeEdge, *, reject_unknown: bool = True):
+    """Acks a wake whose tools the edge holds (or carries inline); else tools_unknown."""
+
+    async def script(e: FakeEdge, frame: dict[str, Any]) -> None:
+        if frame["type"] == "wake":
+            known = "tools" in frame or "toolsHash" not in frame or frame["toolsHash"] == e.held
+            if reject_unknown and not known:
+                e.send(
+                    {"type": "wake_rejected", "wakeId": frame["wakeId"], "reason": "tools_unknown"}
+                )
+                return
+            e.send(
+                {
+                    "type": "wake_ack",
+                    "wakeId": frame["wakeId"],
+                    "conversationId": "c",
+                    "sessionId": "s",
+                }
+            )
+            await asyncio.sleep(0.2)
+            e.send(
+                {"type": "conversation_ended", "wakeId": frame["wakeId"], "reason": "agent_ended"}
+            )
+
+    edge.on_frame = script
+
+
+async def wait_for_config(edge: FakeEdge) -> None:
+    for _ in range(40):
+        if edge.configs:
+            return
+        await asyncio.sleep(0.05)
+
+
+async def test_tools_go_ahead_of_the_wake_when_the_edge_takes_device_config(edge):
+    edge.features = ["device_config"]
+    acking(edge)
+    link, task = await connected_link(edge, tools=TOOLS)
+    await wait_for_config(edge)
+    audio = MemoryAudio(speech(1.0), realtime=True)
+    await audio.start()
+    try:
+        result = await asyncio.wait_for(conversation(link, audio).run(tools=TOOLS), 10)
+    finally:
+        await stop_link(link, task)
+    assert result.reason == EndReason.AGENT_ENDED
+    # Sent once at connect, hash over the bytes; the wake carries only the hash.
+    assert len(edge.configs) == 1 and edge.configs[0][1]
+    wake = edge.frames_of("wake")[0]
+    assert "tools" not in wake and wake["toolsHash"] == edge.configs[0][0]
+
+
+async def test_changed_tools_go_out_again_before_the_wake(edge):
+    edge.features = ["device_config"]
+    acking(edge)
+    link, task = await connected_link(edge, tools=TOOLS)
+    await wait_for_config(edge)
+    audio = MemoryAudio(speech(1.0), realtime=True)
+    await audio.start()
+    more = [
+        *TOOLS,
+        {"name": "get_time", "description": "The time", "parameters": {"type": "object"}},
+    ]
+    try:
+        await asyncio.wait_for(conversation(link, audio).run(tools=more), 10)
+    finally:
+        await stop_link(link, task)
+    assert len(edge.configs) == 2 and all(ok for _, ok in edge.configs)
+    assert edge.frames_of("wake")[0]["toolsHash"] == edge.configs[1][0]
+
+
+async def test_tools_unknown_resends_them_and_wakes_again_inline(edge):
+    edge.features = ["device_config"]
+    acking(edge)
+    link, task = await connected_link(edge, tools=TOOLS)
+    await wait_for_config(edge)
+    edge.held = None  # the edge lost them (a restart, say)
+    audio = MemoryAudio(speech(2.0), realtime=True)
+    await audio.start()
+    try:
+        result = await asyncio.wait_for(conversation(link, audio).run(tools=TOOLS), 10)
+    finally:
+        await stop_link(link, task)
+    assert result.reason == EndReason.AGENT_ENDED
+    first, second = edge.frames_of("wake")
+    assert "toolsHash" in first and second["tools"] == TOOLS
+    assert second["wakeId"] != first["wakeId"]
+    assert len(edge.configs) == 2  # sent again before the second wake
+
+
+async def test_without_the_feature_the_tools_go_inline(edge):
+    acking(edge)
+    link, task = await connected_link(edge, tools=TOOLS)
+    audio = MemoryAudio(speech(1.0), realtime=True)
+    await audio.start()
+    try:
+        await asyncio.wait_for(conversation(link, audio).run(tools=TOOLS), 10)
+    finally:
+        await stop_link(link, task)
+    assert edge.configs == []
+    assert edge.frames_of("wake")[0]["tools"] == TOOLS

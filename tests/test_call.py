@@ -642,17 +642,30 @@ async def test_a_long_preroll_and_live_audio_before_the_first_frame_are_all_kept
     track.stop()
 
 
-async def test_past_the_preroll_bound_only_the_oldest_beyond_it_are_dropped():
-    from roark_device.call import _MIC_PRESTART_FRAMES, MIC_BUFFER_FRAMES
-
+async def test_a_short_preroll_survives_seconds_of_live_audio_before_the_first_frame():
+    # bedroom-2: the TURN allocation timed out, media started 2.9 s after the answer, and
+    # the 1 s room after a 1.9 s pre-roll dropped its oldest frames: "What's" was lost.
     track, _ = fake_mic_track()
     track.preload(numbered(100, start=1))
     for f in numbered(200, start=1001):
         track.push(f)
-    bound = 100 + max(_MIC_PRESTART_FRAMES, 2 * MIC_BUFFER_FRAMES)
     kept = [int(f[0]) for f in track._queue]
-    assert len(kept) == bound and track.dropped == 300 - bound
-    assert kept == (list(range(1, 101)) + list(range(1001, 1201)))[-bound:]
+    assert kept == list(range(1, 101)) + list(range(1001, 1201))
+    assert track.dropped == 0
+    track.stop()
+
+
+async def test_past_the_preroll_bound_only_the_oldest_beyond_it_are_dropped():
+    from roark_device.call import PREROLL_MAX_SECS
+
+    bound = int(PREROLL_MAX_SECS / 0.02)
+    track, _ = fake_mic_track()
+    track.preload(numbered(100, start=1))
+    for f in numbered(600, start=1001):
+        track.push(f)
+    kept = [int(f[0]) for f in track._queue]
+    assert len(kept) == bound and track.dropped == 700 - bound
+    assert kept == (list(range(1, 101)) + list(range(1001, 1601)))[-bound:]
     track.stop()
 
 

@@ -70,6 +70,7 @@ PREROLL_MAX_SECS = 10.0
 # ...starting this long before the first speech in it (leading silence is not sent).
 PREROLL_LEAD_SECS = 0.2
 _FRAME_SECS = 0.02
+_PREROLL_FRAMES = int(PREROLL_MAX_SECS / _FRAME_SECS)
 # Before the track sends anything, it holds at most this much (and what is preloaded).
 _MIC_PRESTART_FRAMES = 50  # 1 s
 # A catch-up may take this many times the frames it owes before it ends regardless (at
@@ -200,10 +201,14 @@ def _mic_track_class() -> type:
             if not frames:
                 return
             self._queue.extendleft(reversed(list(frames)))
-            # Room for the live audio that comes before WebRTC asks for the first frame too.
+            # Room for the live audio that comes before WebRTC asks for the first frame too:
+            # up to the pre-roll bound in all. Media can start seconds after the answer (a
+            # TURN timeout: 2.9 s on bedroom-2), and dropping the oldest here loses the start
+            # of what was said, which is the part that matters.
             self._hard_cap = max(
                 self._hard_cap,
                 len(self._queue) + max(_MIC_PRESTART_FRAMES, 2 * MIC_BUFFER_FRAMES),
+                _PREROLL_FRAMES,
             )
             if self._start is not None:  # before then, the first frame counts it as owed
                 self._start -= len(frames) * _FRAME_SECS

@@ -49,11 +49,13 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
-- The pre-roll no longer loses the start of what was said when the call's audio starts
-  late. Before the track's first frame, it kept the pre-roll plus only 1 s of live
-  audio, so a slow start (a TURN allocation that timed out: media 2.9 s after the last
-  word on bedroom-2) dropped the oldest frames, which are the first words ("The weather
-  like today"). It now keeps up to the pre-roll bound (10 s) before the first frame.
+- The start of what was said is no longer lost when the call's audio starts late. Before
+  the track's first frame, it kept 1 s of live audio (on top of any pre-roll), so a slow
+  start (a TURN allocation that timed out: media 2.9 s after the last word on bedroom-2)
+  dropped the oldest frames, which are the first words ("The weather like today"). Until
+  the first frame it now keeps at least 10 s (the pre-roll bound), or a longer pre-roll
+  plus 1 s, with or without a pre-roll. After the first frame the catch-up's bound is as
+  before. The "Microphone audio dropped" warning now names the bound that applied.
 
 - A relay (TURN) server that does not answer no longer holds the call start 5 s. The
   device sends its answer only once it has gathered its ICE candidates, and aioice

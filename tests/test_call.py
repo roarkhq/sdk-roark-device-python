@@ -618,15 +618,25 @@ def numbered(n: int, start: int = 0) -> list:
     return [np.full(320, start + i, dtype=np.int16) for i in range(n)]
 
 
-async def test_before_the_track_sends_it_keeps_the_newest_second():
-    from roark_device.call import _MIC_PRESTART_FRAMES
+async def test_before_the_track_sends_it_keeps_the_newest_ten_seconds_without_a_preroll():
+    from roark_device.call import _PREROLL_FRAMES
 
     track, _ = fake_mic_track()
-    for f in numbered(_MIC_PRESTART_FRAMES + 30, start=1):
+    for f in numbered(_PREROLL_FRAMES + 30, start=1):
         track.push(f)
     kept = [int(f[0]) for f in track._queue]
-    assert kept == list(range(31, _MIC_PRESTART_FRAMES + 31))  # the oldest went, in order
+    assert kept == list(range(31, _PREROLL_FRAMES + 31))  # the oldest went, in order
     assert track.dropped == 30
+    track.stop()
+
+
+async def test_without_a_preroll_seconds_of_audio_before_the_first_frame_are_kept():
+    # Speech that starts after the answer, with media 2.9 s late (a TURN timeout).
+    track, _ = fake_mic_track()
+    for f in numbered(200, start=1):
+        track.push(f)
+    assert [int(f[0]) for f in track._queue] == list(range(1, 201))
+    assert track.dropped == 0
     track.stop()
 
 
@@ -656,16 +666,59 @@ async def test_a_short_preroll_survives_seconds_of_live_audio_before_the_first_f
 
 
 async def test_past_the_preroll_bound_only_the_oldest_beyond_it_are_dropped():
-    from roark_device.call import PREROLL_MAX_SECS
+    from roark_device.call import _PREROLL_FRAMES
 
-    bound = int(PREROLL_MAX_SECS / 0.02)
     track, _ = fake_mic_track()
     track.preload(numbered(100, start=1))
     for f in numbered(600, start=1001):
         track.push(f)
     kept = [int(f[0]) for f in track._queue]
-    assert len(kept) == bound and track.dropped == 700 - bound
-    assert kept == (list(range(1, 101)) + list(range(1001, 1601)))[-bound:]
+    assert len(kept) == _PREROLL_FRAMES and track.dropped == 700 - _PREROLL_FRAMES
+    assert kept == (list(range(1, 101)) + list(range(1001, 1601)))[-_PREROLL_FRAMES:]
+    track.stop()
+
+
+@pytest.mark.parametrize(("live", "dropped"), [(400, 0), (401, 1)])
+async def test_the_bound_before_the_first_frame_is_exact(live, dropped, caplog):
+    from roark_device.call import _PREROLL_FRAMES
+
+    track, _ = fake_mic_track()
+    track.preload(numbered(100, start=1))
+    with caplog.at_level("WARNING", logger="roark_device.call"):
+        for f in numbered(live, start=1001):
+            track.push(f)
+    assert track.dropped == dropped
+    warned = [r.getMessage() for r in caplog.records if "audio dropped" in r.getMessage()]
+    if dropped:
+        assert warned and f"more than {_PREROLL_FRAMES * 20} ms" in warned[0]
+    else:
+        assert not warned
+    track.stop()
+
+
+async def test_a_preroll_longer_than_the_bound_keeps_it_plus_a_second():
+    from roark_device.call import _MIC_PRESTART_FRAMES
+
+    track, _ = fake_mic_track()
+    track.preload(numbered(500, start=1))
+    for f in numbered(_MIC_PRESTART_FRAMES + 10, start=1001):
+        track.push(f)
+    assert len(track._queue) == 500 + _MIC_PRESTART_FRAMES and track.dropped == 10
+    assert int(track._queue[0][0]) == 11  # the oldest went first
+    track.stop()
+
+
+async def test_after_the_first_frame_the_catch_up_bound_is_not_the_preroll_bound():
+    from roark_device.call import _MIC_PRESTART_FRAMES, _PREROLL_FRAMES
+
+    track, _ = fake_mic_track()
+    track.preload(numbered(100, start=1))
+    await track.recv()  # started: catching up on 99 owed frames
+    assert track._catching_up
+    for f in numbered(_PREROLL_FRAMES, start=1001):  # a stalled consumer
+        track.push(f)
+    # The catch-up's bound (the pre-roll plus a second), not the 10 s one.
+    assert len(track._queue) == 100 + _MIC_PRESTART_FRAMES < _PREROLL_FRAMES
     track.stop()
 
 

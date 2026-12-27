@@ -324,8 +324,11 @@ class SpeechBuffer:
         )
         self._task: asyncio.Task[None] | None = None
 
-    def start(self) -> None:
+    def start(self, heard: Sequence[Pcm] = ()) -> None:
+        """Start listening; ``heard`` is audio already taken from the microphone for this call
+        (persistent mode's fallback: what went to the edge before it declined the wake)."""
         self.audio.drain_input()
+        self.frames.extend(heard)
         self._task = asyncio.create_task(self._read(), name="roark-preroll")
 
     async def _read(self) -> None:

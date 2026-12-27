@@ -8,6 +8,27 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- Persistent mode (Level 1): `RoarkDevice(persistent=True)` (`persistent` in
+  roark-device.toml, `roark-device run --persistent`). `run()` holds one lasting WebRTC
+  connection to Roark's device edge (`roark_device.edge`, contract v1), and a wake goes
+  out on its data channel with the mic on the same tick, the detector's last 200 ms
+  included. There is no mint, session open or ICE at the wake: the edge buffers the
+  audio while it attaches an agent. The connection token comes from `POST
+  /v1/devices/connections` (`agentId`, `deviceId`), or from `edge_tickets=` (a dev
+  token for a staging edge). `device_id` is stable per device: generated once into
+  `~/.config/roark-device/device-id` unless given (`ROARK_DEVICE_ID` overrides). The
+  link reconnects with jittered backoff (1 to 60 s) and a fresh token per attempt. It
+  obeys the edge's `reconnect` (drain, turn_refresh, max_age) and `close` frames, and
+  stays down on `revoked`, `forbidden` or `replaced`. A 403 from the connection route
+  means not enabled: it is asked again every 10 min. The track sends no RTP between
+  conversations. Fallback: if the link is down, or the edge does not ack the wake
+  within 1.5 s (`end` is sent) or rejects it, the call runs the usual way (mint and
+  join, `warm_session` too), with what was heard meanwhile as its pre-roll.
+  `RoarkDevice.fallback_reason` says why (`edge_not_connected`,
+  `edge_reconnecting:<why>`, `edge_not_enabled`, `wake_timeout`,
+  `wake_rejected:<reason>`, `edge_error`). A `forbidden` or `slot_limit` rejection is
+  not retried on the fallback: it plays the error tone. `SpeechBuffer.start()` takes
+  the audio already heard.
 - What is said from the wake word until the call connects is no longer dropped: it
   goes out first, at up to 4x real time, then the call carries on live. So "hey
   Jarvis, what's the weather" in one breath is heard whole, although the question

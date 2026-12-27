@@ -356,6 +356,11 @@ def _parser() -> argparse.ArgumentParser:
         help="while idle, keep a session opened ahead of the wake word (holds a device slot)",
     )
     run.add_argument(
+        "--persistent",
+        action="store_true",
+        help="hold a lasting connection to Roark's device edge (falls back to the usual path)",
+    )
+    run.add_argument(
         "--full-duplex",
         action="store_true",
         help="keep the microphone open while the agent speaks "
@@ -435,6 +440,8 @@ def main(argv: list[str] | None = None) -> int:
                 overrides["half_duplex"] = False
             if args.warm_session:
                 overrides["warm_session"] = True
+            if args.persistent:
+                overrides["persistent"] = True
         config = load_config(args.config, **overrides)
         if args.command in ("run", "eval") and args.tools:
             config.tools = [*config.tools, *args.tools]

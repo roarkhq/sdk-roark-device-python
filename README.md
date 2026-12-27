@@ -144,6 +144,14 @@ The unit runs as `pi`. Edit `User=` and the `ExecStart` path if yours differs. F
 - A fourth warm device keeps retrying its open every minute, and its wake is refused too.
 - Turn warm sessions on for at most two devices per key, give each device its own key, or ask Roark for more slots.
 
+**Persistent mode (`persistent=True`).** The device holds one lasting WebRTC connection to Roark's device edge (`persistent = true` in roark-device.toml, or `roark-device run --persistent`). A wake word goes out on its data channel, and the mic starts on the same tick, including the detector's last 200 ms. A call then needs no mint, no session open and no ICE: the edge buffers what you say while it attaches an agent.
+
+- **Device id.** The edge allows one connection per device, so the id must survive restarts. `device_id` is generated once and kept in `$STATE_DIRECTORY/device-id` (the systemd unit sets `StateDirectory=roark-device`), else `~/.local/state/roark-device/device-id`, unless you pass one (or set `ROARK_DEVICE_ID`). A second device with the same id replaces the first.
+- **Fallback.** While the link is down or reconnecting, or when the edge doesn't take a wake within `edge_wake_ack_secs` (3 s), the call runs the usual way (mint and join, or `warm_session`), and what was heard meanwhile goes out first. `device.fallback_reason` says why the last call didn't use the edge; it is set before `on_state` hears `connecting` for the fallback call.
+- **With `warm_session`.** The warm session is held only while the edge link is down, so the two never hold two device slots.
+- **Idle.** Between conversations the track sends no audio at all. The connection is refreshed when the edge asks (deploys, the TURN refresh, and a weekly maximum age), and only while idle.
+- **Tokens.** Each connect takes a single-use token from `POST /v1/devices/connections`. For a staging edge, pass `edge_tickets=` a function that returns an `EdgeTicket`.
+
 
 **Relay servers.** The device answers the agent's offer once it has gathered its network candidates, including a relay (TURN) allocation. aiortc uses only the first relay URL it can, and Roark passes on its TURN provider's list as it comes, so the device picks the relay itself.
 

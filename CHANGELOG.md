@@ -8,6 +8,37 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- Persistent mode (Level 1): `RoarkDevice(persistent=True)` (`persistent` in
+  roark-device.toml, `roark-device run --persistent`). `run()` holds one lasting WebRTC
+  connection to Roark's device edge (`roark_device.edge`, contract v1), and a wake goes
+  out on its data channel with the mic on the same tick, the detector's last 200 ms
+  included. There is no mint, session open or ICE at the wake: the edge buffers the
+  audio while it attaches an agent. The connection token comes from `POST
+  /v1/devices/connections` (`agentId`, `deviceId`), or from `edge_tickets=` (a dev
+  token for a staging edge). `device_id` is stable per device: generated once and kept
+  under a writable state directory (`$STATE_DIRECTORY`, which the systemd unit's
+  `StateDirectory=roark-device` sets, else `$XDG_STATE_HOME/roark-device`, else the cache
+  directory) unless given (`ROARK_DEVICE_ID` overrides). The link reconnects with
+  jittered backoff (1 to 60 s) and a fresh token per attempt; the backoff starts over
+  only after a link has held for 60 s, and a draining edge (4013) is retried at once only
+  the first time. Two unanswered pings recycle the link, and a wake that finds the last
+  ping unanswered for 5 s falls back at once (`edge_unresponsive`). It obeys the edge's
+  `reconnect` (drain, turn_refresh, max_age; the old link stays up through `after_ms`
+  and past a running conversation) and `close` frames. On `revoked`, `forbidden` or
+  `replaced` it asks again only after about an hour. A 403 from the connection route
+  means not enabled: it is asked again every 10 min (both jittered). The track sends no
+  RTP between conversations. Fallback: if the link is down, goes down under the wake,
+  or the edge does not ack the wake within `edge_wake_ack_secs` (3 s; in
+  roark-device.toml too; `end` is sent, and the link is recycled) or rejects it, the
+  call runs the usual way (mint and join, `warm_session` too), with what was heard
+  meanwhile as its pre-roll. `RoarkDevice.fallback_reason` says why
+  (`edge_not_connected`, `edge_reconnecting:<why>`, `edge_not_enabled`,
+  `edge_unresponsive`, `wake_timeout`, `wake_rejected:<reason>`, `edge_error`), and is
+  set before `on_state(CONNECTING)` is called for the fallback call. A `forbidden` or
+  `slot_limit` rejection is not retried on the fallback: it plays the error tone. With
+  `warm_session` too, the warm session is held only while the link is not up, so the
+  two never take two device slots. `stop()` or `end_call()` before the wake has gone
+  out sends nothing to the edge. `SpeechBuffer.start()` takes the audio already heard.
 - What is said from the wake word until the call connects is no longer dropped: it
   goes out first, at up to 4x real time, then the call carries on live. So "hey
   Jarvis, what's the weather" in one breath is heard whole, although the question

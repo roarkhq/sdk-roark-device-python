@@ -75,6 +75,16 @@ class DeviceConfig:
     # about a second sooner. Holds one of the project's device slots. See
     # RoarkDevice(warm_session=...) and the README.
     warm_session: bool = False
+    # Persistent mode: hold one lasting connection to Roark's device edge, so a wake needs no
+    # mint, session or ICE. Falls back to the usual path when the edge is not reachable. See
+    # RoarkDevice(persistent=...) and the README.
+    persistent: bool = False
+    # This device's stable id for the edge (one connection per device). Unset: generated once
+    # and kept in a state directory ($STATE_DIRECTORY, else ~/.local/state/roark-device);
+    # ROARK_DEVICE_ID overrides.
+    device_id: str | None = None
+    # How long a wake waits for the edge's wake_ack before the call takes the usual path.
+    edge_wake_ack_secs: float = 3.0
     # How long to wait for the STUN and TURN servers before answering the agent, for every
     # relay transport and the whole process. Unset: 1 s for a UDP relay, 3 s for TCP or TLS.
     # See roark_device.set_ice_gather_timeout and the README's "Relay servers".

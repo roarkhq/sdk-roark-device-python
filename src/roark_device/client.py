@@ -18,6 +18,7 @@ takes effect at the next wake without touching the device.
 from __future__ import annotations
 
 import asyncio
+import collections
 import contextlib
 import dataclasses
 import enum
@@ -41,6 +42,17 @@ from roark_device.call import (
     SpeechBuffer,
 )
 from roark_device.config import DEFAULT_STOP_PHRASES, DeviceConfig
+from roark_device.edge import (
+    PRE_WAKE_SECS,
+    WAKE_ACK_SECS,
+    EdgeConversation,
+    EdgeFallbackError,
+    EdgeLink,
+    EdgeRefusedError,
+    TicketSource,
+    claim_connection,
+    default_device_id,
+)
 from roark_device.errors import (
     ConfigError,
     RoarkApiError,
@@ -153,6 +165,10 @@ class RoarkDevice:
         context: ContextSource | None = None,
         preroll_secs: float = PREROLL_MAX_SECS,
         warm_session: bool = False,
+        persistent: bool = False,
+        device_id: str | None = None,
+        edge_tickets: TicketSource | None = None,
+        edge_wake_ack_secs: float = WAKE_ACK_SECS,
     ) -> None:
         if not api_key:
             raise ConfigError("api_key is required")
@@ -202,6 +218,31 @@ class RoarkDevice:
                 f"warm_session needs max_call_secs under {most:.0f} s (a call must end inside "
                 f"the session token's hour), not {max_call_secs!r}"
             )
+        # Persistent mode (Level 1): one lasting connection to Roark's device edge, and the wake
+        # word goes out on it with the mic in the same tick, so a call needs no mint, no session
+        # and no ICE. While the edge is not reachable, or does not take a wake, calls run the
+        # usual way (mint and join; warm_session too), keeping what was heard meanwhile.
+        self.persistent = persistent
+        self.device_id = device_id
+        # Where each connect's single-use token comes from: Roark (POST /v1/devices/connections)
+        # unless given, e.g. a dev token for a staging edge.
+        self._edge_tickets = edge_tickets
+        # How long a wake waits for the edge's wake_ack before the usual path takes the call.
+        if not math.isfinite(edge_wake_ack_secs) or edge_wake_ack_secs <= 0:
+            raise ConfigError(
+                f"edge_wake_ack_secs must be more than 0 seconds, not {edge_wake_ack_secs!r}"
+            )
+        self.edge_wake_ack_secs = edge_wake_ack_secs
+        self._edge: EdgeLink | None = None
+        self._edge_task: asyncio.Task[None] | None = None
+        self._edge_call: EdgeConversation | None = None
+        # The detector's last PRE_WAKE_SECS, sent with an edge wake.
+        self._pre_wake: collections.deque[Any] = collections.deque(
+            maxlen=round(PRE_WAKE_SECS / 0.02)
+        )
+        # Why the last call did not use the edge (None: it did, or persistent mode is off). Set
+        # before on_state(CONNECTING) is called for the fallback call, so on_state can report it.
+        self.fallback_reason: str | None = None
         self.connect_attempts = max(1, connect_attempts)
         self.backoff = backoff or Backoff()
         self.on_event = on_event
@@ -248,6 +289,9 @@ class RoarkDevice:
         api_key, agent_id = config.require_credentials()
         kwargs.setdefault("session_tools", config.session_tools)
         kwargs.setdefault("warm_session", config.warm_session)
+        kwargs.setdefault("persistent", config.persistent)
+        kwargs.setdefault("device_id", config.device_id)
+        kwargs.setdefault("edge_wake_ack_secs", config.edge_wake_ack_secs)
         if config.ice_gather_timeout_secs is not None:
             set_ice_gather_timeout(config.ice_gather_timeout_secs)
         if config.context is not None:
@@ -462,8 +506,14 @@ class RoarkDevice:
             raise
 
     def _keep_warm(self) -> None:
-        """While idle: have a session opened ahead of the wake (warm_session)."""
+        """While idle: have a session opened ahead of the wake (warm_session).
+
+        Not while the edge link is up or making its first connect (persistent mode): a warm
+        session holds a device slot, and the edge's wake needs one too.
+        """
         if not self.warm_session or (self._warm_task is not None and not self._warm_task.done()):
+            return
+        if self._edge is not None and (self._edge.connected or self._edge.status == "connecting"):
             return
         self._warm_task = asyncio.create_task(self._warm_loop(), name="roark-warm")
 
@@ -565,13 +615,13 @@ class RoarkDevice:
                     await audio.stop()
         return await self._talk(audio)
 
-    async def _talk(self, audio: AudioIO) -> CallResult:
+    async def _talk(self, audio: AudioIO, heard: Sequence[Any] = ()) -> CallResult:
         self._end_requested = False
         await self._set_state(DeviceState.CONNECTING)
         preroll = None
         if self.preroll_secs > 0:
             preroll = SpeechBuffer(audio, self.preroll_secs, half_duplex=self.half_duplex)
-            preroll.start()
+            preroll.start(heard)
         try:
             session = await self.connect_with_retry()
         except BaseException:
@@ -628,6 +678,122 @@ class RoarkDevice:
         await self._notify(self.on_call_ended, result)
         return result
 
+    # --- persistent mode ------------------------------------------------------------------------
+
+    def _start_edge(self) -> None:
+        if not self.persistent or self._edge_task is not None:
+            return
+        device_id = self.device_id or default_device_id()
+        self.device_id = device_id
+        tickets = self._edge_tickets
+        if tickets is None:
+
+            async def tickets() -> Any:
+                return await claim_connection(self.base_url, self.api_key, self.agent_id, device_id)
+
+        self._edge = EdgeLink(tickets, device_id=device_id, on_change=self._on_edge_change)
+        self._edge_task = asyncio.create_task(self._edge.run(), name="roark-edge")
+
+    def _on_edge_change(self, connected: bool) -> None:
+        """The link came up: give back the warm session's slot. It went down: warm one if idle."""
+        if not self.warm_session:
+            return
+        if connected:
+            if self._warm_task is not None:
+                self._warm_task.cancel()
+                self._warm_task = None
+            warm, self._warm = self._warm, None
+            if warm is not None:
+                self._end_in_background(warm)
+        elif self._running and self.state == DeviceState.IDLE:
+            self._keep_warm()
+
+    async def _stop_edge(self) -> None:
+        if self._edge is not None:
+            self._edge.stop()
+        if self._edge_task is not None:
+            with contextlib.suppress(BaseException):
+                await asyncio.wait_for(self._edge_task, 10.0)
+        self._edge = self._edge_task = None
+
+    async def _talk_any(self, audio: AudioIO) -> CallResult:
+        """A call after the wake: on the edge when it is up, the usual way otherwise."""
+        link = self._edge
+        if link is None:
+            return await self.talk(audio)
+        if not link.connected:
+            self.fallback_reason = link.fallback_reason
+            logger.warning("Edge not available (%s): the usual call path", self.fallback_reason)
+            if link.unresponsive:
+                link.recycle(self.fallback_reason)
+            return await self.talk(audio)
+        self.fallback_reason = None
+        try:
+            return await self._talk_edge(audio, link)
+        except EdgeFallbackError as f:
+            self.fallback_reason = f.reason
+            logger.warning(
+                "The edge did not take the wake (%s): the usual call path, with the %.1f s heard",
+                f.reason,
+                len(f.heard) * 0.02,
+            )
+            # on_state hears of the fallback: CONNECTING again, with fallback_reason set.
+            await self._set_state(DeviceState.CONNECTING, again=True)
+            return await self._talk(audio, heard=f.heard)
+
+    async def _talk_edge(self, audio: AudioIO, link: EdgeLink) -> CallResult:
+        self._end_requested = False
+        await self._set_state(DeviceState.CONNECTING)
+        tools = self.registry.session_entries() if self.session_tools else None
+
+        async def acked(session: Any) -> None:
+            await self._set_state(DeviceState.IN_CALL)
+            await self._notify(self.on_call_started, session)
+
+        # Made before the context is fetched, so stop() and end_call() meanwhile reach it: it
+        # then ends without sending the wake.
+        call = EdgeConversation(
+            link,
+            audio,
+            tools=self.registry,
+            on_event=self.on_event,
+            on_acked=acked,
+            half_duplex=self.half_duplex,
+            silence_timeout_secs=self.silence_timeout_secs,
+            max_call_secs=self.max_call_secs,
+            stop_phrases=self.stop_phrases,
+            wake_ack_secs=self.edge_wake_ack_secs,
+        )
+        self._edge_call = call
+        try:
+            if self._stopping.is_set():
+                call.stop()
+            elif self._end_requested:
+                call.stop(EndReason.ENDED_BY_DEVICE)
+            context = await self._context_text() if self.context is not None else None
+            result = await call.run(
+                list(self._pre_wake),
+                context=context,
+                tools=tools,
+                timezone=detect_timezone(self.timezone),
+                utc_offset_minutes=utc_offset_minutes(),
+            )
+        except EdgeRefusedError as e:
+            raise RoarkApiError(f"the edge refused the call ({e})", step="edge wake") from e
+        finally:
+            self._edge_call = None
+        if self._end_requested and result.reason == EndReason.STOPPED:
+            result = dataclasses.replace(result, reason=EndReason.ENDED_BY_DEVICE)
+        result = dataclasses.replace(result, url=self.conversation_url(result.conversation_id))
+        logger.info(
+            "Edge call %s ended: %s after %.0fs",
+            result.conversation_id,
+            result.reason,
+            result.duration_secs,
+        )
+        await self._notify(self.on_call_ended, result)
+        return result
+
     # --- the loop -------------------------------------------------------------------------------
 
     def stop(self) -> None:
@@ -639,6 +805,8 @@ class RoarkDevice:
         self._stopping.set()
         if self._call is not None:
             self._call.stop()
+        if self._edge_call is not None:
+            self._edge_call.stop()
 
     def end_call(self) -> bool:
         """End the call in progress, or the one starting, and keep ``run`` going.
@@ -655,6 +823,9 @@ class RoarkDevice:
         """
         if self._call is not None:
             self._call.stop(EndReason.ENDED_BY_DEVICE)
+            return True
+        if self._edge_call is not None:
+            self._edge_call.stop(EndReason.ENDED_BY_DEVICE)
             return True
         if self.state == DeviceState.CONNECTING:
             self._end_requested = True
@@ -689,6 +860,7 @@ class RoarkDevice:
         self._stopping.clear()
         self._running = True
         await audio.start()
+        self._start_edge()
         try:
             while not self._stopping.is_set():
                 # Before idle is announced: a trigger the on_state callback sends for idle
@@ -705,7 +877,7 @@ class RoarkDevice:
                     logger.info("Triggered")
                 self._earcon(audio, earcon.wake)
                 try:
-                    result = await self.talk(audio)
+                    result = await self._talk_any(audio)
                 except (RoarkApiError, SessionJoinError) as e:
                     self._earcon(audio, earcon.error)
                     await self._wait_for_playback(audio)
@@ -725,6 +897,7 @@ class RoarkDevice:
             return None
         finally:
             self._running = False
+            await self._stop_edge()
             await self._drop_warm()
             await self._set_state(DeviceState.STOPPED)
             with contextlib.suppress(Exception):
@@ -753,8 +926,10 @@ class RoarkDevice:
         """
         engine.reset()
         audio.drain_input()
+        self._pre_wake.clear()
         while not self._stopping.is_set():
             frame = await audio.read()
+            self._pre_wake.append(frame)
             if self._trigger.is_set():
                 self._trigger.clear()
                 return "trigger"
@@ -775,8 +950,8 @@ class RoarkDevice:
         if self.earcons:
             audio.play(make(), earcon.EARCON_RATE)
 
-    async def _set_state(self, state: DeviceState) -> None:
-        if state == self.state:
+    async def _set_state(self, state: DeviceState, *, again: bool = False) -> None:
+        if state == self.state and not again:
             return
         self.state = state
         if self.on_state is not None:

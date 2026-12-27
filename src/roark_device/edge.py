@@ -24,6 +24,7 @@ import asyncio
 import collections
 import contextlib
 import fractions
+import hashlib
 import inspect
 import json
 import logging
@@ -111,6 +112,9 @@ CLOSE_REASONS = ("revoked", "forbidden", "replaced")
 
 Clock = Callable[[], float]
 Sleep = Callable[[float], Awaitable[None]]
+# An edge whose welcome lists this takes the tools ahead of the wake (device_config), so the
+# wake carries only their hash: a 20 KB wake needs several round trips on an idle association.
+FEATURE_DEVICE_CONFIG = "device_config"
 
 
 # --- the connection token ---------------------------------------------------------------------
@@ -359,6 +363,40 @@ class EdgeLink:
         self._tasks: list[asyncio.Task[Any]] = []
         self._failures = 0
         self._failure_logged_at: float | None = None
+        # What the edge's welcome advertised, and the tools hash it holds for this connection.
+        self.features: set[str] = set()
+        self._tools_hash: str | None = None
+        # The session tools to keep on the edge (device_config), read at each connect.
+        self.tools_source: Callable[[], list[dict[str, Any]] | None] | None = None
+
+    @property
+    def device_config(self) -> bool:
+        """The edge takes the tools ahead of the wake."""
+        return FEATURE_DEVICE_CONFIG in self.features
+
+    def push_tools(self, tools: list[dict[str, Any]]) -> str | None:
+        """Keep these tools on the edge (device_config) and return their hash for the wake.
+
+        Sent only when they differ from what this connection already holds. The hash is the
+        SHA-256 of the exact bytes of the tools array in the frame, so the edge can check it on
+        the bytes it got. None when the edge does not take device_config or the send failed.
+        """
+        if not self.device_config:
+            return None
+        array = json.dumps(tools, separators=(",", ":"))
+        digest = hashlib.sha256(array.encode("utf-8")).hexdigest()
+        if digest == self._tools_hash:
+            return digest
+        frame = f'{{"v":{V},"type":"device_config","toolsHash":"{digest}","tools":{array}}}'
+        if not self.send_raw(frame):
+            return None
+        self._tools_hash = digest
+        logger.debug("Sent device_config: %d tools, %d bytes", len(tools), len(frame))
+        return digest
+
+    def forget_tools(self) -> None:
+        """The edge says it does not hold our tools (tools_unknown): resend them next time."""
+        self._tools_hash = None
 
     @property
     def connected(self) -> bool:
@@ -398,11 +436,14 @@ class EdgeLink:
             self._go_down(why)
 
     def send(self, message: dict[str, Any]) -> bool:
+        return self.send_raw(json.dumps({"v": V, **message}))
+
+    def send_raw(self, text: str) -> bool:
         channel = self._channel
         if channel is None or channel.readyState != "open":
             return False
         try:
-            channel.send(json.dumps({"v": V, **message}))
+            channel.send(text)
         except Exception as e:  # a channel closing under us
             logger.debug("Edge send failed: %s", e)
             return False
@@ -595,6 +636,12 @@ class EdgeLink:
                         str(welcome.get("message") or welcome),
                     )
                 self.connection_id = welcome.get("deviceConnectionId")
+                features = welcome.get("features")
+                self.features = (
+                    {f for f in features if isinstance(f, str)}
+                    if isinstance(features, list)
+                    else set()
+                )
                 await ws.send_json({"type": "offer", "sdp": pc.localDescription.sdp})
                 answer = await self._frame(ws)
                 if answer.get("type") != "answer":
@@ -607,6 +654,13 @@ class EdgeLink:
                 )
                 await asyncio.wait_for(opened.wait(), CHANNEL_OPEN_SECS)
         self._channel = channel
+        # A fresh association holds no tools: send them now, ahead of any wake.
+        self._tools_hash = None
+        if self.device_config and self.tools_source is not None:
+            with contextlib.suppress(Exception):
+                tools = self.tools_source()
+                if tools:
+                    self.push_tools(tools)
         self._tasks.append(asyncio.create_task(self._ping(), name="roark-edge-ping"))
         logger.debug("Edge handshake took %.1f s", self._clock() - started)
 
@@ -889,7 +943,10 @@ class EdgeConversation:
         }
         if context:
             wake["context"] = context
-        if tools:
+        tools_hash = self.link.push_tools(tools) if tools else None
+        if tools_hash is not None:
+            wake["toolsHash"] = tools_hash
+        elif tools:
             wake["tools"] = tools
         if timezone:
             wake["timezone"] = timezone
@@ -921,6 +978,39 @@ class EdgeConversation:
                 # A link that does not answer a wake is not trusted with the next: a fresh one.
                 self.link.recycle("wake_timeout")
                 raise EdgeFallbackError("wake_timeout", self._take_heard()) from None
+            if (
+                self._rejected is not None
+                and self._rejected.get("reason") == "tools_unknown"
+                and tools
+                and "toolsHash" in wake
+            ):
+                # The edge lost our tools (restarted, say): send them again, and wake again with
+                # them inline and everything heard so far.
+                logger.info("The edge did not hold the device tools; waking again with them")
+                self.link.forget_tools()
+                self.link.push_tools(tools)
+                self.wake_id = str(uuid.uuid4())
+                wake = {k: v for k, v in wake.items() if k != "toolsHash"}
+                wake.update(wakeId=self.wake_id, tools=tools, ts=int(time.time() * 1000))
+                self._rejected = None
+                self._acked.clear()
+                if self._done.is_set():
+                    if self._lost is not None:
+                        raise EdgeFallbackError(
+                            self._fallback or "edge_not_connected", self._take_heard()
+                        )
+                    return self._result()  # stopped meanwhile
+                if not self.link.send(wake):
+                    raise EdgeFallbackError("edge_error", self._take_heard())
+                self._woken = True
+                mic.open(list(self._heard or ()))
+                try:
+                    await asyncio.wait_for(self._acked.wait(), self.wake_ack_secs)
+                except TimeoutError:
+                    self.link.send({"type": "end", "wakeId": self.wake_id})
+                    self._woken = False
+                    self.link.recycle("wake_timeout")
+                    raise EdgeFallbackError("wake_timeout", self._take_heard()) from None
             if self._rejected is not None:
                 self._woken = False
                 reason = str(self._rejected.get("reason") or "unavailable")

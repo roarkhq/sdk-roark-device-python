@@ -39,6 +39,17 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   `warm_session` too, the warm session is held only while the link is not up, so the
   two never take two device slots. `stop()` or `end_call()` before the wake has gone
   out sends nothing to the edge. `SpeechBuffer.start()` takes the audio already heard.
+- Persistent mode keeps the session tools on the edge ahead of the wake, when the
+  edge's `welcome` lists `features: ["device_config"]`. A `device_config{tools,
+  toolsHash}` frame goes out when the data channel opens, and again before a wake whose
+  tools have changed. `toolsHash` is the lowercase-hex SHA-256 of the exact bytes of
+  the tools array in that frame. The wake then carries only `toolsHash`: with 35
+  tools, a 20 KB wake needed several round trips on an idle association, and took
+  about 0.4 s longer to reach the edge (bedroom-2 to us-east-1: wake_ack in
+  0.70-1.11 s, against 0.33-0.49 s for a wake without tools). On
+  `wake_rejected{reason: "tools_unknown"}` (the edge lost them), the device sends
+  `device_config` again and wakes again with the tools inline and everything heard
+  so far. An edge without the feature gets the tools inline in the wake, as before.
 - What is said from the wake word until the call connects is no longer dropped: it
   goes out first, at up to 4x real time, then the call carries on live. So "hey
   Jarvis, what's the weather" in one breath is heard whole, although the question

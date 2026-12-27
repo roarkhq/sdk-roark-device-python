@@ -23,17 +23,20 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import logging
+import math
+import os
 import re
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Protocol
+from typing import Any, Protocol, cast
 
 import aiohttp
 
 from roark_device._version import USER_AGENT
-from roark_device.errors import RoarkApiError, SessionJoinError, api_error_of
+from roark_device.errors import ConfigError, RoarkApiError, SessionJoinError, api_error_of
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +59,69 @@ OFFER_POLL_SECS = 0.05
 # caps the wait at 10 s). An API without it answers at once, and the loop above polls.
 OFFER_LONG_POLL_MS = 8000
 REQUEST_TIMEOUT_SECS = 30.0
+# The answer goes to the agent only once the device has gathered its ICE candidates, and
+# aioice waits up to 5 s for the STUN and TURN servers to reply. One relay that never
+# answered held call starts 5 s. So the default answerer caps the wait by the relay's
+# transport: a UDP allocation takes about 0.1 s from a home connection (1 s leaves room for
+# a lost packet and its retransmission); TCP and TLS take 4 or 5 round trips, so 3 s.
+# The trade: a relay slower than the cap is left out, and a device that can only reach the
+# agent through it fails to connect instead of joining late (see RELAY_FALLBACK below).
+# set_ice_gather_timeout() or ROARK_ICE_GATHER_TIMEOUT_SECS overrides both ("none":
+# aioice's own 5 s).
+DEFAULT_ICE_GATHER_TIMEOUT_SECS = 1.0
+DEFAULT_ICE_GATHER_TIMEOUT_TCP_SECS = 3.0
+ICE_GATHER_TIMEOUT_ENV = "ROARK_ICE_GATHER_TIMEOUT_SECS"
+
+# The relay a call asks aiortc to use. aiortc takes only the first TURN URL it can use, and
+# Roark passes its TURN provider's list through as it comes (UDP 3478 first today, then TCP and
+# TLS). "udp" puts UDP first; "tls" puts TLS (turns:, port 443 first), then TCP, for a network
+# that blocks UDP. RoarkDevice moves to "tls" after a call that could not connect without a
+# relay candidate.
+RELAY_UDP = "udp"
+RELAY_TLS = "tls"
+
+_UNSET: Any = object()
+_gather_timeout_override: Any = _UNSET
+
+
+def _gather_timeout(
+    value: float | str | None, source: str = "the ICE gather timeout"
+) -> float | None:
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text == "none":
+            return None
+        try:
+            value = float(text)
+        except ValueError:
+            raise ConfigError(
+                f"{source} must be a number of seconds or none, not {text!r}"
+            ) from None
+    if value is not None and (not math.isfinite(value) or value <= 0):
+        raise ConfigError(f"{source} must be more than 0 seconds, not {value!r}")
+    return value
+
+
+def set_ice_gather_timeout(secs: float | None) -> None:
+    """How long the device waits for its STUN and TURN servers before it answers the agent,
+    for every relay transport and the whole process (aiortc has no per-connection setting).
+    None: aioice's own 5 s. Raise it on a network that reaches the agent only through a
+    relay that is slow to answer. Raises ConfigError for 0 or less."""
+    global _gather_timeout_override
+    _gather_timeout_override = _gather_timeout(secs)
+
+
+def ice_gather_timeout(tcp: bool = False) -> float | None:
+    """The cap for a gather now: set_ice_gather_timeout(), else ROARK_ICE_GATHER_TIMEOUT_SECS
+    (empty is unset), else the default for the relay's transport. Read at each gather."""
+    if _gather_timeout_override is not _UNSET:
+        return cast("float | None", _gather_timeout_override)
+    env = os.environ.get(ICE_GATHER_TIMEOUT_ENV, "").strip()
+    if env:
+        return _gather_timeout(env, ICE_GATHER_TIMEOUT_ENV)
+    return DEFAULT_ICE_GATHER_TIMEOUT_TCP_SECS if tcp else DEFAULT_ICE_GATHER_TIMEOUT_SECS
+
+
 END_TIMEOUT_SECS = 5.0
 
 # Ending tasks still running, held so they finish even when the caller stopped waiting.
@@ -101,10 +167,119 @@ def ice_servers_of(raw: Any) -> list[IceServerConfig]:
     return servers or [IceServerConfig(urls=url) for url in DEFAULT_ICE_SERVERS]
 
 
+_CAP_STATE: dict[str, Any] = {}
+
+
+def cap_ice_gather() -> bool:
+    """Make aioice's candidate gathering wait at most ``ice_gather_timeout()`` for the relay's
+    transport, rather than its built-in 5 s. Safe to repeat; whether the cap is on.
+
+    It applies to the whole process, because aiortc gives no way to set it per connection. A
+    gather that asks for its own timeout keeps it. It is fail-safe: an aioice without the
+    method or its ``timeout`` parameter is left alone (aioice's 5 s), with one warning.
+    """
+    if _CAP_STATE.get("capped"):
+        return True
+    if _CAP_STATE.get("refused"):
+        return False
+    try:
+        from aioice import ice
+
+        original = ice.Connection.get_component_candidates
+        if "timeout" not in inspect.signature(original).parameters:
+            raise TypeError("get_component_candidates has no timeout parameter")
+    except Exception as e:
+        _CAP_STATE["refused"] = True
+        logger.warning(
+            "Not capping the ICE gather (%s: %s): a relay that does not answer can hold a call "
+            "start up to aioice's 5 s",
+            type(e).__name__,
+            e,
+        )
+        return False
+
+    # aioice's own signature, timeout included.
+    async def capped(
+        self: Any,
+        component: int,
+        addresses: list[str],
+        timeout: float | None = None,  # noqa: ASYNC109
+    ) -> Any:
+        if timeout is None:
+            tcp = getattr(self, "turn_transport", "udp") == "tcp" or bool(
+                getattr(self, "turn_ssl", False)
+            )
+            timeout = ice_gather_timeout(tcp=tcp)
+        if timeout is None:
+            return await original(self, component, addresses)
+        return await original(self, component, addresses, timeout=timeout)  # type: ignore[arg-type]
+
+    ice.Connection.get_component_candidates = capped  # type: ignore[method-assign]
+    _CAP_STATE.update(capped=True, original=original)
+    return True
+
+
+def _uncap_ice_gather() -> None:
+    """Undo cap_ice_gather (for tests)."""
+    original = _CAP_STATE.pop("original", None)
+    if original is not None:
+        from aioice import ice
+
+        ice.Connection.get_component_candidates = original  # type: ignore[method-assign]
+    _CAP_STATE.clear()
+
+
+def _urls(server: IceServerConfig) -> list[str]:
+    return [server.urls] if isinstance(server.urls, str) else list(server.urls)
+
+
+def _has_relay(ice_servers: list[IceServerConfig]) -> bool:
+    return any(url.startswith(("turn:", "turns:")) for s in ice_servers for url in _urls(s))
+
+
+def _relay_rank(url: str, relay: str) -> int:
+    tls = url.startswith("turns:")
+    tcp = "transport=tcp" in url
+    if relay == RELAY_TLS:
+        if tls:
+            return 0 if ":443" in url else 1
+        return 2 if tcp else 3
+    return 0 if not (tls or tcp) else (1 if not tls else 2)
+
+
+def order_ice_servers(
+    ice_servers: list[IceServerConfig], relay: str = RELAY_UDP
+) -> list[IceServerConfig]:
+    """The servers with the wanted relay's URL first, as aiortc uses only the first TURN URL it
+    can. STUN servers keep their order; each TURN URL keeps its credentials."""
+    if relay not in (RELAY_UDP, RELAY_TLS):
+        raise ConfigError(f"relay must be {RELAY_UDP!r} or {RELAY_TLS!r}, not {relay!r}")
+    others: list[IceServerConfig] = []
+    turns: list[tuple[int, int, IceServerConfig]] = []
+    for server in ice_servers:
+        relay_urls = [u for u in _urls(server) if u.startswith(("turn:", "turns:"))]
+        if not relay_urls:
+            others.append(server)
+            continue
+        rest = [u for u in _urls(server) if u not in relay_urls]
+        if rest:
+            others.append(
+                IceServerConfig(urls=rest, username=server.username, credential=server.credential)
+            )
+        for url in relay_urls:
+            entry = IceServerConfig(
+                urls=url, username=server.username, credential=server.credential
+            )
+            turns.append((_relay_rank(url, relay), len(turns), entry))
+    return others + [entry for _, _, entry in sorted(turns, key=lambda t: (t[0], t[1]))]
+
+
 def pipecat_connection(ice_servers: list[IceServerConfig]) -> Answerer:
-    """The default answerer: pipecat's SmallWebRTCConnection (aiortc underneath)."""
+    """The default answerer: pipecat's SmallWebRTCConnection (aiortc underneath), with the
+    ICE gather capped. ``start_device_session`` hands it the servers in relay order."""
     from pipecat.transports.smallwebrtc.connection import IceServer, SmallWebRTCConnection
 
+    cap_ice_gather()
     connection: Answerer = SmallWebRTCConnection(
         ice_servers=[
             IceServer(urls=s.urls, username=s.username, credential=s.credential)
@@ -134,6 +309,8 @@ class DeviceSession:
     end: Callable[[], Awaitable[None]]
     # The minted conversation's id: its call id in the Roark app once recorded.
     conversation_id: str | None = None
+    # Whether the answer offered a relay candidate (None: the session had no relay servers).
+    relayed: bool | None = None
 
 
 # A strict (Zod) API's error for a top-level key it does not know. A path before it ("tools.0:")
@@ -499,15 +676,21 @@ async def start_device_session(
     offer_poll_secs: float = OFFER_POLL_SECS,
     tools: list[dict[str, Any]] | None = None,
     context: str | None = None,
+    relay: str = RELAY_UDP,
 ) -> DeviceSession:
     """Start the hosted agent on an opened session and answer its offer (steps 2 to 4).
 
     ``tools`` and ``context``, when given, go with the connect and replace the ones sent
     at mint (a fresh home snapshot at wake, say). Raises RoarkApiError when the API
     refuses a step, SessionJoinError when the call could not be set up. Either way, the
-    session has been ended.
+    session has been ended. ``relay``: which relay the default answerer puts first
+    (``RELAY_UDP`` or ``RELAY_TLS``); a ``connection_factory`` gets the servers as they came.
     """
-    make_connection = connection_factory or pipecat_connection
+    if connection_factory is None:
+        make_connection: ConnectionFactory = pipecat_connection
+        servers = order_ice_servers(opened.ice_servers, relay)
+    else:
+        make_connection, servers = connection_factory, opened.ice_servers
     http, path, auth, session_id = opened.http, opened.path, opened.auth, opened.session_id
 
     async def status() -> str | None:
@@ -534,11 +717,18 @@ async def start_device_session(
         offer = await _wait_for_offer(
             http, path, auth, connecting, wait_secs=offer_wait_secs, poll_secs=offer_poll_secs
         )
-        connection = make_connection(opened.ice_servers)
+        connection = make_connection(servers)
         await connection.initialize(sdp=offer["sdp"], type=offer.get("type", "offer"))
         answer = connection.get_answer()
         if not answer:
             raise SessionJoinError("the WebRTC connection produced no answer to the agent's offer")
+        relayed = (" typ relay" in answer["sdp"]) if _has_relay(opened.ice_servers) else None
+        if relayed is False:
+            logger.warning(
+                "Roark session %s: answering without a relay candidate (the TURN server did not "
+                "answer in time); the call needs a direct path",
+                session_id,
+            )
         await _request(
             http,
             "POST",
@@ -564,6 +754,7 @@ async def start_device_session(
         ice_servers=opened.ice_servers,
         status=status,
         end=opened.end,
+        relayed=relayed,
     )
 
 
@@ -577,6 +768,7 @@ async def join_device_session(
     tools: list[dict[str, Any]] | None = None,
     context: str | None = None,
     http: aiohttp.ClientSession | None = None,
+    relay: str = RELAY_UDP,
 ) -> DeviceSession:
     """Open the session, start the hosted agent, answer its offer.
 
@@ -595,6 +787,7 @@ async def join_device_session(
         offer_poll_secs=offer_poll_secs,
         tools=tools,
         context=context,
+        relay=relay,
     )
 
 

@@ -673,15 +673,18 @@ async def test_the_warm_attempt_waits_less_for_the_offer(api, monkeypatch):
     real = client_mod.start_device_session
 
     async def recording(opened, **kwargs):
-        waits.append(kwargs.get("offer_wait_secs"))
+        waits.append((kwargs.get("offer_wait_secs"), kwargs.get("relay")))
         return await real(opened, **kwargs)
 
     monkeypatch.setattr(client_mod, "start_device_session", recording)
     device, ptt, runner, _ = await run_warm(api)
-    ptt.press()
-    await wait_until(lambda: api.count("answer") == 1)
-    assert waits == [client_mod.WARM_OFFER_WAIT_SECS]
-    await stop(device, runner)
+    device.relay = "tls"  # a network found to block UDP earlier
+    try:
+        ptt.press()
+        await wait_until(lambda: api.count("answer") == 1)
+    finally:
+        await stop(device, runner)
+    assert waits == [(client_mod.WARM_OFFER_WAIT_SECS, "tls")]
 
 
 async def test_a_warm_session_that_cannot_start_falls_back_to_a_fresh_one(api):
@@ -790,3 +793,126 @@ def test_the_cli_takes_warm_session():
 
     assert build_parser().parse_args(["run", "--warm-session"]).warm_session is True
     assert build_parser().parse_args(["run"]).warm_session is False
+
+
+# --- which relay -------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("reason", "relay_in_answer", "switched"),
+    [
+        (EndReason.CONNECT_TIMEOUT, False, True),  # no relay and no direct path: UDP blocked
+        (EndReason.CONNECT_TIMEOUT, True, False),  # the relay was there: something else
+        (EndReason.SESSION_ENDED, False, False),  # it connected directly: nothing to fix
+    ],
+)
+async def test_a_call_that_could_not_connect_without_a_relay_moves_to_the_tls_relay(
+    api, monkeypatch, reason, relay_in_answer, switched
+):
+    import roark_device.client as client_mod
+    from roark_device.call import CallResult
+
+    class Answer(ScriptedConnection):
+        def get_answer(self):
+            answer = super().get_answer()
+            extra = "a=candidate:1 1 UDP 1 203.0.113.9 3478 typ relay raddr 0.0.0.0 rport 0\r\n"
+            return {**answer, "sdp": answer["sdp"] + (extra if relay_in_answer else "")}
+
+    class FakeCall:
+        def __init__(self, session, *a, **k):
+            self.session = session
+
+        def stop(self, *a):
+            pass
+
+        async def run(self):
+            return CallResult(reason, self.session.session_id, 15.0, False)
+
+    monkeypatch.setattr(client_mod, "Call", FakeCall)
+    relays = []
+    real = client_mod.join_device_session
+
+    async def recording(*a, **kwargs):
+        relays.append(kwargs.get("relay"))
+        return await real(*a, **kwargs)
+
+    monkeypatch.setattr(client_mod, "join_device_session", recording)
+    device = make_device(api, connection_cls=Answer)
+    await device.talk()
+    await device.talk()
+    assert relays == ["udp", "tls" if switched else "udp"]
+    assert device.relay == ("tls" if switched else "udp")
+
+
+def test_the_gather_cap_comes_from_the_config_file(tmp_path, monkeypatch):
+    import roark_device.signaling as sig
+    from roark_device import load_config
+    from roark_device.tools import ToolRegistry
+
+    monkeypatch.setattr(sig, "_gather_timeout_override", sig._UNSET)
+    path = tmp_path / "roark-device.toml"
+    path.write_text("ice_gather_timeout_secs = 4\n")
+    config = load_config(path, api_key=API_KEY, agent_id=AGENT)
+    RoarkDevice.from_config(
+        config, audio=MemoryAudio(), wake_word=PushToTalk(), tools=ToolRegistry()
+    )
+    assert sig.ice_gather_timeout() == 4.0
+    assert sig.ice_gather_timeout(tcp=True) == 4.0
+
+
+def test_warm_session_with_a_nan_call_cap_is_refused(api):
+    with pytest.raises(ConfigError):
+        make_device(api, warm_session=True, max_call_secs=float("nan"))
+
+
+async def test_a_refused_replacement_keeps_the_current_one_until_it_would_pass_its_limit(api):
+    device, _, runner, clock = await run_warm(api)
+    first = device._warm
+    api.mint_responses = [(429, {"code": "quota_exceeded", "message": "full"})]
+    clock.advance(2920 - 15)  # time for the replacement: refused
+    await wait_until(lambda: api.count("mint") == 2 and clock.sleeping == 1)
+    # 15 s left, and the next try is in 60 s: past its limit by then, so it is given back now.
+    assert device._warm is None
+    await wait_until(lambda: api.ended == 1)
+    assert first is not None
+    await stop(device, runner)
+
+
+async def test_a_refused_replacement_with_time_to_spare_keeps_the_current_one(api, monkeypatch):
+    import roark_device.client as client_mod
+
+    monkeypatch.setattr(client_mod, "WARM_SESSION_REROLL_LEAD_SECS", 120.0)
+    device, _, runner, clock = await run_warm(api)
+    first = device._warm
+    api.mint_responses = [(429, {"code": "quota_exceeded", "message": "full"})]
+    clock.advance(2920 - 120)  # 120 s left: the next try (60 s) still comes before its limit
+    await wait_until(lambda: api.count("mint") == 2 and clock.sleeping == 1)
+    assert device._warm is first
+    assert api.ended == 0
+    await stop(device, runner)
+
+
+async def test_without_a_context_source_the_warm_connect_sends_none(api):
+    device, ptt, runner, _ = await run_warm(api)
+    try:
+        ptt.press()
+        await wait_until(lambda: api.count("connect") == 1)
+    finally:
+        await stop(device, runner)
+    body = api.first("connect").body or {}
+    assert "context" not in body  # nothing to clear: the mint had none
+
+
+def test_the_session_clock_counts_through_a_suspend(monkeypatch):
+    import time
+
+    from roark_device import signaling
+
+    if hasattr(time, "CLOCK_BOOTTIME"):
+        monkeypatch.setattr(
+            time, "clock_gettime", lambda clock: 123.0 if clock == time.CLOCK_BOOTTIME else 0.0
+        )
+        assert signaling.session_clock() == 123.0
+    monkeypatch.delattr(time, "CLOCK_BOOTTIME", raising=False)
+    monkeypatch.setattr(time, "monotonic", lambda: 7.0)
+    assert signaling.session_clock() == 7.0  # where there is no boot clock

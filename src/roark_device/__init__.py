@@ -18,6 +18,7 @@ from roark_device.signaling import (
     DeviceSession,
     join_device_session,
     mint_device_conversation,
+    set_ice_gather_timeout,
 )
 from roark_device.tools import Param, Tool, ToolRegistry
 
@@ -48,4 +49,5 @@ __all__ = [
     "load_config",
     "mint_device_conversation",
     "parse_agent_event",
+    "set_ice_gather_timeout",
 ]

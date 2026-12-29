@@ -215,12 +215,16 @@ ui = DeviceUI()
 device = RoarkDevice(api_key, agent_id, audio=ui.wrap_audio(audio))
 ui.attach(device)
 
+
 @device.tool
 async def set_light(name: str, on: bool) -> str:
     ui.action("light", "Turning on" if on else "Turning off", detail=name, icon="light")
     ...
-    ui.action("light", "Turned on" if on else "Turned off", detail=name, icon="light", status="done")
+    ui.action(
+        "light", "Turned on" if on else "Turned off", detail=name, icon="light", status="done"
+    )
     return "done"
+
 
 async with ui:
     await device.run()

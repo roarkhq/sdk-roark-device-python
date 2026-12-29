@@ -185,7 +185,7 @@ def test_url_and_loopback() -> None:
     assert DeviceUI("::1").url == "http://[::1]:8787"
     assert DeviceUI("::1").loopback and DeviceUI("127.0.0.1").loopback
     assert not DeviceUI("0.0.0.0").loopback and not DeviceUI("192.168.1.5").loopback
-    assert "http://192.168.1.5:8787" in DeviceUI("192.168.1.5").allowed_origins()
+    assert DeviceUI("192.168.1.5").allowed_origins() >= {"http://192.168.1.5:8787"}
 
 
 def test_confirm_has_no_tone_by_default() -> None:
@@ -355,6 +355,8 @@ def test_many_sticky_messages_fit() -> None:
     for i in range(CLIENT_QUEUE + 10):
         outbox.first(str(i))
     assert len(outbox.items) == CLIENT_QUEUE + 10
+    # A broadcast before the writer drains them does not close the new page.
+    assert outbox.put("caption", is_level=False)
 
 
 async def test_the_page_opened_by_another_name_with_a_token() -> None:
@@ -377,6 +379,6 @@ async def test_the_page_opened_by_another_name_with_a_token() -> None:
                 assert e.status == 403
 
 
-async def test_mixed_case_host_is_its_own_origin() -> None:
+def test_mixed_case_host_is_its_own_origin() -> None:
     ui = DeviceUI("MyPi.local", 8787)
-    assert "http://mypi.local:8787" in ui.allowed_origins()
+    assert ui.allowed_origins() >= {"http://mypi.local:8787"}

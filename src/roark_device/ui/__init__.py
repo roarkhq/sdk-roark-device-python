@@ -214,10 +214,12 @@ class _Outbox:
     def __init__(self) -> None:
         self.items: deque[tuple[bool, str]] = deque()  # (is a level, data)
         self.ready = asyncio.Event()
+        self.room = CLIENT_QUEUE  # grows by the messages queued at connect
 
     def first(self, data: str) -> None:
         """Hello and the sticky state, before the page joins: never dropped."""
         self.items.append((False, data))
+        self.room += 1
         self.ready.set()
 
     def put(self, data: str, *, is_level: bool) -> bool:
@@ -227,9 +229,9 @@ class _Outbox:
                 self.items.append((True, data))
                 self.ready.set()
             return True
-        if len(self.items) >= CLIENT_QUEUE:
+        if len(self.items) >= self.room:
             self.items = deque(item for item in self.items if not item[0])
-            if len(self.items) >= CLIENT_QUEUE:
+            if len(self.items) >= self.room:
                 return False
         self.items.append((False, data))
         self.ready.set()

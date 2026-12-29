@@ -26,12 +26,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hmac
 import inspect
 import ipaddress
 import json
 import logging
 import math
 import time
+from collections import deque
 from collections.abc import Awaitable, Callable, Iterable
 from importlib import resources
 from types import TracebackType
@@ -58,7 +60,9 @@ FULL_SCALE_RMS = 6000.0
 # The UI states, in the order a call usually goes through them.
 STATES = ("idle", "wake", "listening", "thinking", "speaking")
 
-# Messages queued for one page before the newest levels are dropped (a stalled page).
+# Messages queued for one page that falls behind: levels stop being queued past the first
+# number, and past the second the page is closed (after its queued levels are dropped).
+LEVEL_WATERMARK = 8
 CLIENT_QUEUE = 64
 
 _STATIC = "static"
@@ -85,6 +89,12 @@ class Captions:
     repeat, and only when its first message starts with that run of earlier turns followed
     by a space; the decision holds for the whole turn. Anything else, such as "No" then
     "No, cancel it", is left alone.
+
+    Known risk: a runtime whose user partials grow word by word can produce the same shape
+    on clean input, when a new turn's partials pass through exactly an earlier turn ("Yes",
+    then "Yes please"); that turn loses its first words. The two cannot be told apart, so
+    the flag stays only until PR 586 is in production; turn it off for agents that are not
+    on gpt-live.
     """
 
     # TODO: drop strip_stale_prefix once app-agent-service PR 586, which stops gpt-live user
@@ -198,6 +208,40 @@ class LevelAudio:
         return getattr(self.inner, name)
 
 
+class _Outbox:
+    """What is waiting to go to one page. Levels are the first to be dropped."""
+
+    def __init__(self) -> None:
+        self.items: deque[tuple[bool, str]] = deque()  # (is a level, data)
+        self.ready = asyncio.Event()
+
+    def first(self, data: str) -> None:
+        """Hello and the sticky state, before the page joins: never dropped."""
+        self.items.append((False, data))
+        self.ready.set()
+
+    def put(self, data: str, *, is_level: bool) -> bool:
+        """Queue a message; False when the page is too far behind and should be closed."""
+        if is_level:
+            if len(self.items) < LEVEL_WATERMARK:
+                self.items.append((True, data))
+                self.ready.set()
+            return True
+        if len(self.items) >= CLIENT_QUEUE:
+            self.items = deque(item for item in self.items if not item[0])
+            if len(self.items) >= CLIENT_QUEUE:
+                return False
+        self.items.append((False, data))
+        self.ready.set()
+        return True
+
+    async def get(self) -> str:
+        while not self.items:
+            self.ready.clear()
+            await self.ready.wait()
+        return self.items.popleft()[1]
+
+
 class DeviceUI:
     """The device's screen: a web page and the local event stream it reads. See the module doc."""
 
@@ -222,7 +266,7 @@ class DeviceUI:
         self.hint = hint
         # Browser origins, besides the device's own page, that may join the stream (a
         # dashboard that embeds <roark-device-ui>), e.g. "http://homeassistant.local:8123".
-        self.origins = {o.rstrip("/") for o in origins}
+        self.origins = {o.rstrip("/").lower() for o in origins}
         # When set, the page and the stream need ?token=<token>.
         self.token = token or None
         self.state = "idle"
@@ -233,7 +277,7 @@ class DeviceUI:
         # Called on taps from the page; by default they start and end calls on the device.
         self.on_tap: Callable[[], Any] | None = None
         self.on_stop: Callable[[], Any] | None = None
-        self._clients: dict[web.WebSocketResponse, asyncio.Queue[str]] = {}
+        self._clients: dict[web.WebSocketResponse, _Outbox] = {}
         self._sticky: dict[str, dict[str, Any]] = {}
         self._awaiting_reply = False
         self._runner: web.AppRunner | None = None
@@ -406,15 +450,12 @@ class DeviceUI:
         if not self._clients:
             return
         data = json.dumps(msg, separators=(",", ":"), ensure_ascii=False)
-        for ws, queue in list(self._clients.items()):
-            if queue.full():
-                if msg.get("type") == "level":
-                    continue  # levels are the first to go
+        is_level = msg.get("type") == "level"
+        for ws, outbox in list(self._clients.items()):
+            if not outbox.put(data, is_level=is_level):
                 logger.warning("Device UI: a page is not keeping up; closing it")
                 self._clients.pop(ws, None)
                 self._spawn(ws.close())
-                continue
-            queue.put_nowait(data)
 
     def _drop_call_sticky(self) -> None:
         self._sticky.pop("confirm", None)
@@ -445,8 +486,23 @@ class DeviceUI:
             f"http://[::1]:{self.port}",
         }
         if self.host not in ("127.0.0.1", "localhost", "::1", "0.0.0.0", "::", ""):
-            own.add(self.url)
+            own.add(self.url.lower())  # browsers send the host in lower case
         return own | self.origins
+
+    def _origin_ok(self, request: web.Request) -> bool:
+        origin = request.headers.get("Origin")
+        if origin is None:
+            return True  # not a browser
+        origin = origin.rstrip("/").lower()
+        if origin in self.allowed_origins():
+            return True
+        # The device's own page opened by another name or address (ui_host 0.0.0.0, say):
+        # its origin is the Host it asked for. Only with a valid token, so a page elsewhere
+        # cannot use a name that points at the device (DNS rebinding) to get in.
+        if self.token is not None and self._token_ok(request):
+            host = request.headers.get("Host", "").lower()
+            return bool(host) and origin in (f"http://{host}", f"https://{host}")
+        return False
 
     async def start(self) -> None:
         app = web.Application()
@@ -499,7 +555,10 @@ class DeviceUI:
         await self.stop()
 
     def _token_ok(self, request: web.Request) -> bool:
-        return self.token is None or request.query.get("token") == self.token
+        if self.token is None:
+            return True
+        given = request.query.get("token", "")
+        return hmac.compare_digest(given.encode(), self.token.encode())
 
     async def _index(self, request: web.Request) -> web.Response:
         if not self._token_ok(request):
@@ -522,15 +581,15 @@ class DeviceUI:
         # Browsers apply no CORS to websockets: without this, any page open in a browser on
         # the machine could read the captions and start a call. Clients that send no Origin
         # (not a browser) are let in.
-        origin = request.headers.get("Origin")
-        if origin is not None and origin.rstrip("/") not in self.allowed_origins():
+        if not self._origin_ok(request):
+            origin = request.headers.get("Origin")
             logger.warning("Device UI: refused a page from %s (add it to origins)", origin)
             raise web.HTTPForbidden(text="origin not allowed")
         if not self._token_ok(request):
             raise web.HTTPForbidden(text="token required")
         ws = web.WebSocketResponse(heartbeat=20)
         await ws.prepare(request)
-        queue: asyncio.Queue[str] = asyncio.Queue(CLIENT_QUEUE)
+        outbox = _Outbox()
         hello = {
             "type": "hello",
             "protocol": PROTOCOL_VERSION,
@@ -539,11 +598,11 @@ class DeviceUI:
             "hint": self.hint,
         }
         # Hello and the sticky state go in first, then the page joins: nothing in between.
-        queue.put_nowait(json.dumps(hello, ensure_ascii=False))
+        outbox.first(json.dumps(hello, ensure_ascii=False))
         for msg in list(self._sticky.values()):
-            queue.put_nowait(json.dumps(msg, ensure_ascii=False))
-        self._clients[ws] = queue
-        writer = asyncio.create_task(self._write(ws, queue))
+            outbox.first(json.dumps(msg, ensure_ascii=False))
+        self._clients[ws] = outbox
+        writer = asyncio.create_task(self._write(ws, outbox))
         try:
             async for raw in ws:
                 if raw.type != WSMsgType.TEXT:
@@ -559,10 +618,10 @@ class DeviceUI:
         return ws
 
     @staticmethod
-    async def _write(ws: web.WebSocketResponse, queue: asyncio.Queue[str]) -> None:
+    async def _write(ws: web.WebSocketResponse, outbox: _Outbox) -> None:
         with contextlib.suppress(Exception):
             while True:
-                await ws.send_str(await queue.get())
+                await ws.send_str(await outbox.get())
 
     def _from_page(self, msg: dict[str, Any]) -> None:
         kind = msg.get("type")

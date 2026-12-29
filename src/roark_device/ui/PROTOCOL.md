@@ -16,7 +16,12 @@ that would break a client following these rules bumps `protocol`.
   403. Browsers apply no CORS to websockets, so this is what keeps other pages from starting
   calls. Clients that send no `Origin` header (not a browser) are let in.
 - With a `token` (`ui_token`), the page (`/`) and the stream need `?token=<token>`. Set one
-  whenever `host` is not a loopback address.
+  whenever `host` is not a loopback address. With a valid token, a page whose origin is the
+  `Host` it asked for (the device's own page opened as `http://<device>:8787/?token=...`) is
+  also let in.
+- Origins are compared in lower case.
+- A page that falls behind stops getting `level` messages; one still behind on other
+  messages is closed (it reconnects and gets the sticky state again).
 
 ## Device to screen
 

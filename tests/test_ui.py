@@ -330,11 +330,53 @@ async def test_token() -> None:
 
 
 async def test_a_stalled_page_loses_levels_first() -> None:
+    from roark_device.ui import CLIENT_QUEUE, LEVEL_WATERMARK, _Outbox
+
     ui = DeviceUI()
-    queue: asyncio.Queue[str] = asyncio.Queue(2)
+    outbox = _Outbox()
     ws: Any = object()
-    ui._clients[ws] = queue
-    ui.send({"type": "level", "mic": 0.1, "speaker": 0})
-    ui.send({"type": "level", "mic": 0.1, "speaker": 0})
-    ui.send({"type": "level", "mic": 0.1, "speaker": 0})  # dropped
-    assert queue.qsize() == 2 and ws in ui._clients
+    ui._clients[ws] = outbox
+    for _ in range(LEVEL_WATERMARK + 5):
+        ui.send({"type": "level", "mic": 0.1, "speaker": 0})
+    assert len(outbox.items) == LEVEL_WATERMARK  # levels stop being queued
+    for i in range(CLIENT_QUEUE - 1):
+        ui.send({"type": "action", "id": str(i), "title": "x"})
+    # Full: the queued levels make way, so the final caption is kept and the page stays.
+    ui.send({"type": "transcript", "role": "user", "text": "Lights on", "final": True})
+    assert ws in ui._clients
+    assert all(not level for level, _ in outbox.items)
+    assert '"Lights on"' in outbox.items[-1][1]
+
+
+def test_many_sticky_messages_fit() -> None:
+    from roark_device.ui import CLIENT_QUEUE, _Outbox
+
+    outbox = _Outbox()
+    for i in range(CLIENT_QUEUE + 10):
+        outbox.first(str(i))
+    assert len(outbox.items) == CLIENT_QUEUE + 10
+
+
+async def test_the_page_opened_by_another_name_with_a_token() -> None:
+    # ui_host 0.0.0.0: the page at http://<device>:8787/?token=... sends that origin.
+    ui = DeviceUI("0.0.0.0", 0, token="s3cret")
+    async with ui, aiohttp.ClientSession() as http:
+        url = f"http://127.0.0.1:{ui.port}/events"
+        name = f"mypi.local:{ui.port}"
+        own = {"Host": name, "Origin": f"http://MyPi.local:{ui.port}"}
+        async with http.ws_connect(url + "?token=s3cret", headers=own) as ws:
+            assert (await next_of(ws, "hello"))["protocol"] == 1
+        for bad_url, headers in (
+            (url, own),  # no token
+            (url + "?token=s3cret", {"Host": name, "Origin": "http://evil.example"}),
+        ):
+            try:
+                async with http.ws_connect(bad_url, headers=headers):
+                    raise AssertionError("let in")
+            except aiohttp.WSServerHandshakeError as e:
+                assert e.status == 403
+
+
+async def test_mixed_case_host_is_its_own_origin() -> None:
+    ui = DeviceUI("MyPi.local", 8787)
+    assert "http://mypi.local:8787" in ui.allowed_origins()

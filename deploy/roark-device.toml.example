@@ -26,6 +26,11 @@ half_duplex = true
 echo_cancellation = false         # needs the [aec] extra
 earcons = true
 
+# A screen: open http://localhost:8787 in a kiosk browser on the device (or `run --ui`).
+# ui_host = "0.0.0.0" lets other machines on the network open it, and start calls.
+ui = false
+ui_port = 8787
+
 silence_timeout_secs = 30
 max_call_secs = 600
 stop_phrases = ["stop listening", "goodbye", "hang up", "that's all"]

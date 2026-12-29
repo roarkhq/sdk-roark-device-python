@@ -90,6 +90,12 @@ class DeviceConfig:
     # See roark_device.set_ice_gather_timeout and the README's "Relay servers".
     ice_gather_timeout_secs: float | None = None
 
+    # A screen for the device: a web page and a local event stream (roark_device.ui), at
+    # http://localhost:<ui_port>. ui_host "0.0.0.0" lets other machines open it, and start calls.
+    ui: bool = False
+    ui_host: str = "127.0.0.1"
+    ui_port: int = 8787
+
     # End the call after this long with nobody speaking (neither side).
     silence_timeout_secs: float = 30.0
     # End any call after this long.

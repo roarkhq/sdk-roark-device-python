@@ -37,42 +37,10 @@ def test_captions_number_turns_and_replace_partials() -> None:
     assert b["final"] and b["text"] == "What's the weather"
 
 
-def stale_call(c: Captions) -> None:
-    c.feed("user", "What's the weather like", True)
-    c.feed("assistant", "Sunny.", True)
-    c.feed("user", "Okay, thank you", True)
-    c.feed("assistant", "Any", False)
-
-
-def test_captions_cut_earlier_user_turns_from_a_stale_turn() -> None:
-    # Before app-agent-service PR 586: the late final is re-sent alone during the reply,
-    # then the next turn's partials start with it.
-    c = Captions()
-    stale_call(c)
-    assert c.feed("user", "Okay, thank you", False) is None  # the repeat, held back
-    c.feed("assistant", "Any time.", True)
-    first = c.feed("user", "Okay, thank you Tell", False)
-    later = c.feed("user", "Okay, thank you Tell me a joke", False)
-    assert first is not None and first["text"] == "Tell"
-    assert (
-        later is not None and later["text"] == "Tell me a joke" and later["turn"] == first["turn"]
-    )
-
-
-def test_captions_cut_a_run_of_several_earlier_turns() -> None:
-    c = Captions()
-    stale_call(c)
-    assert c.feed("user", "What's the weather like Okay, thank you", False) is None
-    c.feed("assistant", "Any time.", True)
-    msg = c.feed("user", "What's the weather like Okay, thank you Tell me a joke", False)
-    assert msg is not None and msg["text"] == "Tell me a joke"
-
-
-def test_captions_leave_clean_turns_alone() -> None:
-    # After PR 586 the partials are clean. A turn that starts like an earlier one keeps its
-    # words, as a first message or after growing from a repeat of it.
+def test_captions_keep_each_turn_as_sent() -> None:
+    # A turn that starts like an earlier one keeps its words.
     cases = [
-        ("Yes", "Yesterday I left"),
+        ("Yes", "Yes please"),
         ("No", "No, cancel it"),
         ("Turn on the light", "Turn on the light in the kitchen"),
     ]
@@ -80,51 +48,21 @@ def test_captions_leave_clean_turns_alone() -> None:
         c = Captions()
         c.feed("user", earlier, True)
         c.feed("assistant", "Okay.", True)
+        msg = c.feed("user", earlier, False)
+        assert msg is not None and msg["text"] == earlier and msg["turn"] == 3
         msg = c.feed("user", now, False)
-        assert msg is not None and msg["text"] == now, (earlier, now)
+        assert msg is not None and msg["text"] == now and msg["turn"] == 3, (earlier, now)
         final = c.feed("user", now, True)
-        assert final is not None and final["text"] == now, (earlier, now)
-    c = Captions()
-    c.feed("user", "No", True)
-    c.feed("assistant", "Okay.", True)
-    assert c.feed("user", "No", False) is None  # could be the stale repeat: held
-    msg = c.feed("user", "No, cancel it", False)
-    assert msg is not None and msg["text"] == "No, cancel it"
+        assert final is not None and final["text"] == now and final["turn"] == 3
 
 
-def test_captions_show_a_repeated_answer() -> None:
-    c = Captions()
-    c.feed("user", "Yes", True)
-    c.feed("assistant", "Sure?", True)
-    assert c.feed("user", "Yes", False) is None
-    msg = c.feed("user", "Yes", True)
-    assert msg is not None and msg["text"] == "Yes"
-
-
-def test_captions_decide_once_per_turn() -> None:
-    c = Captions()
-    c.feed("user", "Turn on the light", True)
-    c.feed("assistant", "Done.", True)
-    c.feed("user", "Turn", False)  # passes untouched: this turn is never cut
-    msg = c.feed("user", "Turn on the light in the kitchen", False)
-    assert msg is not None and msg["text"] == "Turn on the light in the kitchen"
-
-
-def test_captions_without_stripping() -> None:
-    c = Captions(strip_stale_prefix=False)
-    stale_call(c)
-    repeat = c.feed("user", "Okay, thank you", False)
-    assert repeat is not None and repeat["text"] == "Okay, thank you"
-
-
-def test_captions_remember_a_user_turn_with_no_final() -> None:
+def test_captions_a_user_turn_with_no_final_ends_at_the_reply() -> None:
     c = Captions()
     c.feed("user", "Turn on the lights", False)
-    c.feed("assistant", "Done", False)
-    assert c.feed("user", "Turn on the lights", False) is None
-    c.feed("assistant", "Done.", True)
-    msg = c.feed("user", "Turn on the lights And the fan", False)
-    assert msg is not None and msg["text"] == "And the fan"
+    reply = c.feed("assistant", "Done", False)
+    again = c.feed("user", "And the fan", False)
+    assert reply is not None and again is not None
+    assert (reply["turn"], again["turn"]) == (2, 3)
 
 
 def test_captions_reset_per_call() -> None:

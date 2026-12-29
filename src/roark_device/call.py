@@ -70,7 +70,9 @@ PREROLL_MAX_SECS = 10.0
 # ...starting this long before the first speech in it (leading silence is not sent).
 PREROLL_LEAD_SECS = 0.2
 _FRAME_SECS = 0.02
-# Before the track sends anything, it holds at most this much (and what is preloaded).
+_PREROLL_FRAMES = int(PREROLL_MAX_SECS / _FRAME_SECS)
+# Room after what is preloaded, and the catch-up's starting bound for audio queued before the
+# first frame (until that frame, at least _PREROLL_FRAMES are kept).
 _MIC_PRESTART_FRAMES = 50  # 1 s
 # A catch-up may take this many times the frames it owes before it ends regardless (at
 # 4x it needs 4/3 of them): a consumer that cannot keep up gets the usual cap after that.
@@ -171,9 +173,14 @@ def _mic_track_class() -> type:
 
         def push(self, frame: Pcm) -> None:
             self._queue.append(frame)
-            if self._start is None or self._catching_up:
-                # Not sending yet, or catching up on what was said while connecting (and
-                # what came meanwhile): nothing is late yet, so only the hard bound drops.
+            if self._start is None:
+                # Not sending yet: media can start seconds after the answer (a TURN timeout:
+                # 2.9 s on bedroom-2), and dropping the oldest here loses the first words.
+                # So at least the pre-roll bound is kept, pre-roll or not.
+                cap = max(self._hard_cap, _PREROLL_FRAMES)
+            elif self._catching_up:
+                # Catching up on what was said while connecting (and what came meanwhile):
+                # nothing is late yet, so only the hard bound drops.
                 cap = self._hard_cap
             else:
                 # Room for what the track owes its schedule, but only so much: a consumer
@@ -191,7 +198,7 @@ def _mic_track_class() -> type:
                     logger.warning(
                         "Microphone audio dropped: more than %d ms queued for the call "
                         "(%d frames dropped so far)",
-                        MIC_BUFFER_FRAMES * 20,
+                        cap * 20,
                         self.dropped,
                     )
 

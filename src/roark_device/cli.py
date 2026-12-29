@@ -57,6 +57,26 @@ def build_audio(config: DeviceConfig) -> Any:
         from roark_device.audio.aec import SpeexEchoCanceller
 
         echo = SpeexEchoCanceller()
+    if config.audio_backend == "virtual":
+        from roark_device.audio.base import SAMPLE_RATE
+        from roark_device.audio.virtual import (
+            DEFAULT_VIRTUAL_OUTPUT_RATE,
+            Clip,
+            Timeline,
+            VirtualAudio,
+            read_wav,
+        )
+
+        rate = config.input_rate or SAMPLE_RATE
+        steps: list[Any] = []
+        if config.virtual_mic:
+            steps.append(Clip(read_wav(config.virtual_mic, rate), "audio", config.virtual_mic))
+        return VirtualAudio(
+            Timeline(steps, rate=rate),
+            input_rate=rate,
+            output_rate=config.output_rate or DEFAULT_VIRTUAL_OUTPUT_RATE,
+            echo_canceller=echo,
+        )
     return SoundDeviceAudio(
         input_device=config.input_device,
         output_device=config.output_device,
@@ -215,12 +235,25 @@ async def _run(config: DeviceConfig, *, keyboard: bool, once: bool) -> int:
     print(_local_time_line(config.timezone), file=sys.stderr)
     if engine.name != "push-to-talk":
         print(f"Listening for “{engine.name.replace('_', ' ')}”. Ctrl+C to quit.", file=sys.stderr)
-    if ui is None:
-        return await run_device(device, once=once)
-    ui.attach(device)
-    async with ui:
-        print(f"Screen: {ui.url}", file=sys.stderr)
-        return await run_device(device, once=once)
+    try:
+        if ui is None:
+            return await run_device(device, once=once)
+        ui.attach(device)
+        async with ui:
+            print(f"Screen: {ui.url}", file=sys.stderr)
+            return await run_device(device, once=once)
+    finally:
+        _save_virtual(audio, config)
+
+
+def _save_virtual(audio: Any, config: DeviceConfig) -> None:
+    """With the virtual backend, write what the microphone heard and the speaker played."""
+    from roark_device.audio.virtual import VirtualAudio
+
+    inner = getattr(audio, "inner", audio)  # the UI wraps the audio
+    if isinstance(inner, VirtualAudio) and config.virtual_capture_dir:
+        files = inner.save(config.virtual_capture_dir)
+        print(f"Virtual audio: {files['mic']}, {files['speaker']}", file=sys.stderr)
 
 
 async def _test_mic(config: DeviceConfig, seconds: float, *, wake: bool) -> int:
@@ -336,6 +369,15 @@ def _parser() -> argparse.ArgumentParser:
             help="hey_jarvis, alexa, hey_mycroft, hey_rhasspy, a .onnx path, "
             "push-to-talk or porcupine",
         )
+        p.add_argument(
+            "--audio",
+            choices=("sounddevice", "virtual"),
+            help="audio backend: PortAudio (default) or a virtual mic and recording speaker",
+        )
+        p.add_argument("--mic-wav", help="--audio virtual: a WAV the virtual microphone plays")
+        p.add_argument(
+            "--capture-dir", help="--audio virtual: write mic.wav and speaker.wav here at exit"
+        )
         p.add_argument("-v", "--verbose", action="store_true", help="debug logging")
 
     run = sub.add_parser("run", help="listen for the wake word and talk to your agent")
@@ -445,6 +487,9 @@ def main(argv: list[str] | None = None) -> int:
             "input_device": args.input_device,
             "output_device": args.output_device,
             "wake_word": args.wake_word,
+            "audio_backend": getattr(args, "audio", None),
+            "virtual_mic": getattr(args, "mic_wav", None),
+            "virtual_capture_dir": getattr(args, "capture_dir", None),
         }
         if args.command in ("run", "eval"):
             overrides["agent_id"] = args.agent

@@ -29,3 +29,6 @@ env/
 # Local device config
 roark-device.toml
 !examples/**/roark-device.toml
+
+# Simulator runs (python -m roark_device.simulate)
+sim-runs/

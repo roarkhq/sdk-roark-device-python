@@ -1,0 +1,16 @@
+# Say the wake word, then a question; the agent should answer out loud.
+name: hey-jarvis-positive
+wake_word: hey_jarvis
+timeline:
+  - wait: edge              # persistent mode: hold the mic silent until the edge link is up
+  - silence: 1.5
+  - wake: {say: "Hey Jarvis", voice: Samantha, rate: 140}
+  - silence: 0.6            # spoken into the pre-roll, as a person would
+  - utterance: {say: "What's the weather like today?", voice: Samantha}   # or a WAV path
+  - wait: agent_done        # until the agent has answered and gone quiet
+    timeout_secs: 45
+expect:
+  wake: true
+  session: true
+  agent_audio: true
+timeout_secs: 120

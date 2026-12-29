@@ -195,7 +195,9 @@ async def _run(config: DeviceConfig, *, keyboard: bool, once: bool) -> int:
     if config.ui:
         from roark_device.ui import DeviceUI
 
-        ui = DeviceUI(config.ui_host, config.ui_port)
+        ui = DeviceUI(
+            config.ui_host, config.ui_port, origins=config.ui_origins, token=config.ui_token
+        )
         audio = ui.wrap_audio(audio)
     device = RoarkDevice.from_config(
         config,

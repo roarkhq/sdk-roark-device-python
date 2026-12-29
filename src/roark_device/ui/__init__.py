@@ -17,8 +17,9 @@ A tool can put its own chip, card or toast on the screen with ``action``, ``conf
 ``toast`` and ``timers``.
 
 Taps on the page start a call (``device.trigger()``) and end one (``device.end_call()``).
-The server listens on 127.0.0.1 unless told otherwise: anyone who can reach it can start a
-call on the device.
+A tap opens the microphone, so the stream is guarded: it listens on 127.0.0.1 unless told
+otherwise, a browser page can join it only from an allowed origin (the device's own page,
+plus ``origins``), and ``token`` makes every page and stream request carry ``?token=``.
 """
 
 from __future__ import annotations
@@ -26,6 +27,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import inspect
+import ipaddress
 import json
 import logging
 import math
@@ -37,6 +39,7 @@ from typing import TYPE_CHECKING, Any
 
 from aiohttp import WSMsgType, web
 
+from roark_device._version import __version__
 from roark_device.audio.base import AudioIO, Pcm, rms
 from roark_device.events import TranscriptEvent, TurnStateEvent
 
@@ -55,6 +58,9 @@ FULL_SCALE_RMS = 6000.0
 # The UI states, in the order a call usually goes through them.
 STATES = ("idle", "wake", "listening", "thinking", "speaking")
 
+# Messages queued for one page before the newest levels are dropped (a stalled page).
+CLIENT_QUEUE = 64
+
 _STATIC = "static"
 _CONTENT_TYPES = {".html": "text/html", ".js": "text/javascript", ".css": "text/css"}
 
@@ -69,13 +75,22 @@ def level(value: float, full_scale: float = FULL_SCALE_RMS) -> float:
 class Captions:
     """Turns the agent's transcript events into one caption per turn, each with its own id.
 
-    Partials grow and are replaced in place; a final closes the turn. Some runtimes put
-    the user's earlier turns in front of a partial (a speech-to-speech model's late final
-    landing after the turn was reset); those are cut off here, so every screen shows only
-    the words of the turn in progress.
+    Partials grow and are replaced in place; a final closes the turn. ``turn`` starts at 1
+    in each call (``reset``).
+
+    ``strip_stale_prefix``: on gpt-live, Roark's agent service can put the user's earlier
+    turns in front of a new turn's partials. That shape always starts with a partial that
+    only repeats earlier turns (the late final re-sent on its own), then partials made of
+    those turns, a space and the new words. So a turn is cut only when it follows such a
+    repeat, and only when its first message starts with that run of earlier turns followed
+    by a space; the decision holds for the whole turn. Anything else, such as "No" then
+    "No, cancel it", is left alone.
     """
 
-    def __init__(self) -> None:
+    # TODO: drop strip_stale_prefix once app-agent-service PR 586, which stops gpt-live user
+    # partials carrying earlier turns, is in production. On clean captions it can only hurt.
+    def __init__(self, *, strip_stale_prefix: bool = True) -> None:
+        self.strip_stale_prefix = strip_stale_prefix
         self.reset()
 
     def reset(self) -> None:
@@ -83,25 +98,40 @@ class Captions:
         self._open: str | None = None  # the role whose turn is open
         self._said: list[str] = []  # the user's earlier turns this call
         self._partial = ""
+        self._repeat: str | None = None  # earlier turns just re-sent alone, as a partial
+        self._stale: str | None = None  # what is cut from this turn, decided on its first message
 
-    def _this_turn(self, text: str) -> str:
-        for _ in range(len(self._said)):
-            for earlier in self._said:
-                if text.startswith(earlier) and len(text) > len(earlier):
-                    text = text[len(earlier) :].lstrip(" ,.")
-                    break
-            else:
-                break
-        return text
+    def _runs(self) -> list[str]:
+        """The runs of earlier user turns that end at the most recent one, longest first."""
+        return [" ".join(self._said[i:]) for i in range(len(self._said))]
+
+    @staticmethod
+    def _after(text: str, prefix: str) -> str | None:
+        """``text`` without ``prefix`` and the space after it, or None when it does not start so."""
+        if not text.startswith(prefix + " "):
+            return None
+        return text[len(prefix) :].lstrip(" ") or None
 
     def feed(self, role: str, text: str, final: bool) -> dict[str, Any] | None:
         """The caption message for one transcript event, or None when there is nothing to show."""
         text = text.strip()
-        if role == "user":
-            text = self._this_turn(text)
         if not text:
             return None
-        if self._open != role:
+        new_turn = self._open != role
+        if role == "user" and self.strip_stale_prefix:
+            if new_turn and not final and text in self._runs():
+                self._repeat = text  # wait for the turn's next message
+                return None
+            if new_turn:
+                self._stale = None
+                if self._repeat is not None and self._after(text, self._repeat) is not None:
+                    self._stale = self._repeat
+                self._repeat = None
+            if self._stale is not None:
+                if text == self._stale:
+                    return None
+                text = self._after(text, self._stale) or text
+        if new_turn:
             self._close()
             self._turn += 1
             self._open = role
@@ -179,6 +209,9 @@ class DeviceUI:
         page: bool = True,
         title: str = "Roark",
         hint: str | None = None,
+        origins: Iterable[str] = (),
+        token: str | None = None,
+        strip_stale_prefix: bool = True,
     ) -> None:
         self.host = host
         self.port = port
@@ -187,16 +220,21 @@ class DeviceUI:
         # The idle hint on the page ("Say “hey jarvis” or tap"); attach() makes one from the
         # device's wake word when unset.
         self.hint = hint
+        # Browser origins, besides the device's own page, that may join the stream (a
+        # dashboard that embeds <roark-device-ui>), e.g. "http://homeassistant.local:8123".
+        self.origins = {o.rstrip("/") for o in origins}
+        # When set, the page and the stream need ?token=<token>.
+        self.token = token or None
         self.state = "idle"
-        self.captions = Captions()
+        self.call = 0  # goes up with each call; captions' turn ids start again at 1
+        self.captions = Captions(strip_stale_prefix=strip_stale_prefix)
         self.device: RoarkDevice | None = None
         self.audio: LevelAudio | None = None
         # Called on taps from the page; by default they start and end calls on the device.
         self.on_tap: Callable[[], Any] | None = None
         self.on_stop: Callable[[], Any] | None = None
-        self._clients: set[web.WebSocketResponse] = set()
+        self._clients: dict[web.WebSocketResponse, asyncio.Queue[str]] = {}
         self._sticky: dict[str, dict[str, Any]] = {}
-        self._seq = 0
         self._awaiting_reply = False
         self._runner: web.AppRunner | None = None
         self._levels: asyncio.Task[None] | None = None
@@ -239,12 +277,14 @@ class DeviceUI:
         """A ``DeviceState`` value: ``idle``, ``connecting``, ``in_call`` or ``stopped``."""
         if state == "connecting":
             if self.state == "idle":
+                self.call += 1
                 self.captions.reset()
                 self._awaiting_reply = False
                 self._drop_call_sticky()
                 self.set_state("wake")
         elif state == "in_call":
-            if self.state in ("idle", "wake"):
+            # Only from wake: a call ended from the screen while it was starting stays idle.
+            if self.state == "wake":
                 self.set_state("listening")
         else:
             self.set_state("idle")
@@ -254,6 +294,7 @@ class DeviceUI:
         if isinstance(event, TranscriptEvent):
             msg = self.captions.feed(event.role, event.text, event.final)
             if msg is not None:
+                msg["call"] = self.call
                 self.send(msg)
             if event.is_user and event.final:
                 self._awaiting_reply = True
@@ -286,8 +327,7 @@ class DeviceUI:
         if state == self.state:
             return
         self.state = state
-        self._seq += 1
-        msg = {"type": "state", "state": state, "seq": self._seq}
+        msg = {"type": "state", "state": state, "call": self.call}
         self._sticky["state"] = msg
         if state == "idle":
             self._drop_call_sticky()
@@ -326,10 +366,10 @@ class DeviceUI:
         label: str = "Confirm",
         hint: str = "Say “yes” to confirm",
         icon: str = "auto",
-        tone: str = "",
+        tone: str | None = None,
     ) -> None:
         """A card asking the user to confirm something; it stays until ``clear_confirm``.
-        ``tone`` ``danger`` colours it for something destructive."""
+        ``tone="danger"`` colours it for something destructive."""
         msg = {
             "type": "confirm",
             "id": id,
@@ -338,8 +378,9 @@ class DeviceUI:
             "label": label,
             "hint": hint,
             "icon": icon,
-            "tone": tone,
         }
+        if tone:
+            msg["tone"] = tone
         self.send(msg, sticky="confirm")
 
     def clear_confirm(self) -> None:
@@ -365,8 +406,15 @@ class DeviceUI:
         if not self._clients:
             return
         data = json.dumps(msg, separators=(",", ":"), ensure_ascii=False)
-        for ws in list(self._clients):
-            self._spawn(_send_quietly(ws, data))
+        for ws, queue in list(self._clients.items()):
+            if queue.full():
+                if msg.get("type") == "level":
+                    continue  # levels are the first to go
+                logger.warning("Device UI: a page is not keeping up; closing it")
+                self._clients.pop(ws, None)
+                self._spawn(ws.close())
+                continue
+            queue.put_nowait(data)
 
     def _drop_call_sticky(self) -> None:
         self._sticky.pop("confirm", None)
@@ -375,8 +423,30 @@ class DeviceUI:
 
     @property
     def url(self) -> str:
-        host = "localhost" if self.host in ("127.0.0.1", "0.0.0.0", "::") else self.host
+        host = "localhost" if self.host in ("127.0.0.1", "0.0.0.0", "::", "") else self.host
+        if ":" in host:
+            host = f"[{host}]"
         return f"http://{host}:{self.port}"
+
+    @property
+    def loopback(self) -> bool:
+        if self.host == "localhost":
+            return True
+        try:
+            return ipaddress.ip_address(self.host).is_loopback
+        except ValueError:
+            return False
+
+    def allowed_origins(self) -> set[str]:
+        """The browser origins that may join the stream."""
+        own = {
+            f"http://localhost:{self.port}",
+            f"http://127.0.0.1:{self.port}",
+            f"http://[::1]:{self.port}",
+        }
+        if self.host not in ("127.0.0.1", "localhost", "::1", "0.0.0.0", "::", ""):
+            own.add(self.url)
+        return own | self.origins
 
     async def start(self) -> None:
         app = web.Application()
@@ -395,6 +465,12 @@ class DeviceUI:
                 self.port = sockets[0].getsockname()[1]
         self._levels = asyncio.create_task(self._level_loop())
         logger.info("Device UI on %s", self.url)
+        if not self.loopback:
+            logger.warning(
+                "Device UI listens on %s: other machines can open it and start calls%s",
+                self.host,
+                "" if self.token else " (set a token to require one)",
+            )
 
     async def stop(self) -> None:
         if self._levels is not None:
@@ -405,6 +481,7 @@ class DeviceUI:
         for ws in list(self._clients):
             with contextlib.suppress(Exception):
                 await ws.close()
+        self._clients.clear()
         if self._runner is not None:
             await self._runner.cleanup()
             self._runner = None
@@ -421,7 +498,12 @@ class DeviceUI:
     ) -> None:
         await self.stop()
 
+    def _token_ok(self, request: web.Request) -> bool:
+        return self.token is None or request.query.get("token") == self.token
+
     async def _index(self, request: web.Request) -> web.Response:
+        if not self._token_ok(request):
+            raise web.HTTPForbidden(text="token required")
         page = _read(_STATIC, "index.html").replace("{{title}}", _html(self.title))
         return web.Response(text=page, content_type="text/html")
 
@@ -437,18 +519,32 @@ class DeviceUI:
         return handler
 
     async def _events(self, request: web.Request) -> web.WebSocketResponse:
+        # Browsers apply no CORS to websockets: without this, any page open in a browser on
+        # the machine could read the captions and start a call. Clients that send no Origin
+        # (not a browser) are let in.
+        origin = request.headers.get("Origin")
+        if origin is not None and origin.rstrip("/") not in self.allowed_origins():
+            logger.warning("Device UI: refused a page from %s (add it to origins)", origin)
+            raise web.HTTPForbidden(text="origin not allowed")
+        if not self._token_ok(request):
+            raise web.HTTPForbidden(text="token required")
         ws = web.WebSocketResponse(heartbeat=20)
         await ws.prepare(request)
-        self._clients.add(ws)
+        queue: asyncio.Queue[str] = asyncio.Queue(CLIENT_QUEUE)
+        hello = {
+            "type": "hello",
+            "protocol": PROTOCOL_VERSION,
+            "sdk": __version__,
+            "device_id": getattr(self.device, "device_id", None),
+            "hint": self.hint,
+        }
+        # Hello and the sticky state go in first, then the page joins: nothing in between.
+        queue.put_nowait(json.dumps(hello, ensure_ascii=False))
+        for msg in list(self._sticky.values()):
+            queue.put_nowait(json.dumps(msg, ensure_ascii=False))
+        self._clients[ws] = queue
+        writer = asyncio.create_task(self._write(ws, queue))
         try:
-            await ws.send_str(
-                json.dumps(
-                    {"type": "hello", "protocol": PROTOCOL_VERSION, "hint": self.hint},
-                    ensure_ascii=False,
-                )
-            )
-            for msg in list(self._sticky.values()):
-                await ws.send_str(json.dumps(msg, ensure_ascii=False))
             async for raw in ws:
                 if raw.type != WSMsgType.TEXT:
                     continue
@@ -458,8 +554,15 @@ class DeviceUI:
                     continue
                 self._from_page(msg if isinstance(msg, dict) else {})
         finally:
-            self._clients.discard(ws)
+            self._clients.pop(ws, None)
+            writer.cancel()
         return ws
+
+    @staticmethod
+    async def _write(ws: web.WebSocketResponse, queue: asyncio.Queue[str]) -> None:
+        with contextlib.suppress(Exception):
+            while True:
+                await ws.send_str(await queue.get())
 
     def _from_page(self, msg: dict[str, Any]) -> None:
         kind = msg.get("type")
@@ -493,13 +596,8 @@ class DeviceUI:
             was_speaking = speaking
             if self._clients:
                 mic = 0.0 if speaking else level(audio.mic_rms)
-                self.send(
-                    {
-                        "type": "level",
-                        "m": round(mic, 3),
-                        "o": round(level(audio.output_level()), 3),
-                    }
-                )
+                speaker = round(level(audio.output_level()), 3)
+                self.send({"type": "level", "mic": round(mic, 3), "speaker": speaker})
 
     def _spawn(self, coro: Awaitable[Any]) -> None:
         task = asyncio.ensure_future(coro)
@@ -516,11 +614,6 @@ async def _call(fn: Callable[..., Any] | None, *args: Any) -> None:
             await result
     except Exception:
         logger.exception("device UI callback failed")
-
-
-async def _send_quietly(ws: web.WebSocketResponse, data: str) -> None:
-    with contextlib.suppress(Exception):
-        await ws.send_str(data)
 
 
 def _read(*parts: str) -> str:

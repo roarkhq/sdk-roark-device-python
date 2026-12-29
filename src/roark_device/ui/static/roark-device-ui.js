@@ -9,7 +9,8 @@
 //   <roark-device-ui mode="overlay"></roark-device-ui>
 //
 // Attributes:
-//   src   the event stream (default: the server this script came from, /events)
+//   src   the event stream (default: the server this script came from, /events, with the
+//         page's ?token= when it has one)
 //   mode  "page": a full screen with a resting orb and a hint while idle (the SDK's own page);
 //         "overlay" (default): invisible while idle, over any page (a dashboard, a kiosk app)
 //   hint  the idle hint in page mode (default: the device's, e.g. "Say “hey jarvis” or tap")
@@ -17,7 +18,15 @@
 (() => {
   if (customElements.get("roark-device-ui")) return;
   const SCRIPT = document.currentScript && document.currentScript.src;
-  const DEFAULT_SRC = SCRIPT ? new URL("/events", SCRIPT).href.replace(/^http/, "ws") : "ws://127.0.0.1:8787/events";
+  const DEFAULT_SRC = (() => {
+    const src = SCRIPT ? new URL("/events", SCRIPT) : new URL("ws://127.0.0.1:8787/events");
+    // A device that needs a token: the page's ?token= (or the script's) goes on the stream.
+    const token = new URLSearchParams(location.search).get("token") || (SCRIPT && new URL(SCRIPT).searchParams.get("token"));
+    if (token) src.searchParams.set("token", token);
+    return src.href.replace(/^http/, "ws");
+  })();
+  const STATES = ["idle", "wake", "listening", "thinking", "speaking"];
+  const STATUSES = ["pending", "done", "error"];
   const PROTOCOL = 1;
 
   const ICONS = {
@@ -275,7 +284,8 @@
         caption: $(".caption"), who: $(".caption .who"), txt: $(".caption .txt"), actions: $(".actions"),
         card: $(".card"), toast: $(".toast"), timers: $(".timers"), hint: $(".hint-idle") };
       this.state = "idle";
-      this.level = { m: 0, o: 0 };
+      this.level = { mic: 0, speaker: 0 };
+      this.call = null;
       this.smooth = 0;
       this.timers = [];
       this.chips = new Map();
@@ -328,13 +338,18 @@
           if (m.hint && !this.getAttribute("hint")) this.$.hint.textContent = m.hint;
           break;
         case "state":
+          if (m.call !== undefined && m.call !== this.call) { this.call = m.call; this.turn = { role: null, id: -1 }; }
           if (this.dismissedAt && m.state !== "wake" && m.state !== "idle" && performance.now() - this.dismissedAt < 1500) break;
           if (m.state === "wake") this.dismissedAt = 0;
           this.setState(m.state);
           break;
         case "level": this.level = m; break;
-        case "transcript": if (this.state !== "idle") this.caption(m); break;
-        case "action": if (this.state !== "idle") this.action(m); break;
+        case "transcript":
+          // Turn ids start again at 1 in each call.
+          if (m.call !== undefined && m.call !== this.call) { this.call = m.call; this.turn = { role: null, id: -1 }; }
+          if (this.state !== "idle") this.caption(m);
+          break;
+        case "action": if (this.state !== "idle") this.action({ ...m, status: STATUSES.includes(m.status) ? m.status : "pending" }); break;
         case "confirm": if (this.state !== "idle") this.confirm(m); break;
         case "confirm_clear": this.clearConfirm(); break;
         case "toast": this.showToast(m); break;
@@ -351,10 +366,12 @@
 
     // ------------------------------------------------------------------ state
     setState(s) {
+      // A state this version does not know counts as some kind of active one.
+      const known = STATES.includes(s);
       const r = this.$.root;
       const was = this.state;
       this.state = s;
-      r.dataset.state = s;
+      r.dataset.state = known ? s : "listening";
       const on = s !== "idle";
       r.classList.toggle("on", on);
       if (s === "wake") {
@@ -372,7 +389,7 @@
       requestAnimationFrame(this._raf);
       if (t - (this._lastT || 0) < 32) return; // ~30 fps is plenty for level-following
       this._lastT = t;
-      const lv = this.state === "speaking" ? this.level.o : this.state === "idle" ? 0 : this.level.m;
+      const lv = this.state === "speaking" ? this.level.speaker || 0 : this.state === "idle" ? 0 : this.level.mic || 0;
       const target = this.state === "thinking" ? 0.35 : this.state === "wake" ? 0.9 : lv;
       this.smooth += (target - this.smooth) * (target > this.smooth ? 0.35 : 0.12);
       const a = this.smooth;

@@ -15,7 +15,9 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   `ws://localhost:8787/events` (protocol 1, `ui/PROTOCOL.md`). The same page is the
   `<roark-device-ui>` element for embedding in another page. Captions come one per turn
   with a turn id and only that turn's words. Taps start (`trigger()`) and end
-  (`end_call()`) calls. Tools can show chips, cards, toasts and timers.
+  (`end_call()`) calls. Tools can show chips, cards, toasts and timers. Browser pages
+  may join the stream only from the device's own origin or `ui_origins`; `ui_token`
+  requires `?token=` on the page and the stream.
 - Persistent mode (Level 1): `RoarkDevice(persistent=True)` (`persistent` in
   roark-device.toml, `roark-device run --persistent`). `run()` holds one lasting WebRTC
   connection to Roark's device edge (`roark_device.edge`, contract v1), and a wake goes

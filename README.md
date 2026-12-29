@@ -203,8 +203,13 @@ To put it over a page of your own (a dashboard, a kiosk app), load the element f
 ```
 
 `mode="overlay"` stays invisible while idle. Theme it with the CSS properties `--roark-font`,
-`--roark-accent` and `--roark-bottom`. The server listens on 127.0.0.1; set `ui_host = "0.0.0.0"`
-only if other machines should reach it, since anyone who can open it can start a call.
+`--roark-accent` and `--roark-bottom`.
+
+A tap opens the microphone, so the stream is guarded. It listens on 127.0.0.1, and a browser
+page may join it only from the device's own page or an origin in `ui_origins` (list the
+dashboard that embeds the element, e.g. `ui_origins = ["http://homeassistant.local:8123"]`).
+If other machines should reach it (`ui_host = "0.0.0.0"`), also set `ui_token` and open
+`http://<device>:8787/?token=<ui_token>`.
 
 From Python, and to show your own chips and cards from a tool:
 

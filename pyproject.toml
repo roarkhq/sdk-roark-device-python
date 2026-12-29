@@ -50,6 +50,8 @@ porcupine = ["pvporcupine>=3,<5"]
 aec = ["speexdsp>=0.1.1,<1"]
 # A push button on a Raspberry Pi GPIO pin as push-to-talk.
 gpio = ["gpiozero>=2,<3"]
+# The device simulator's YAML scenarios (python -m roark_device.simulate); JSON needs nothing.
+sim = ["pyyaml>=6,<7"]
 dev = [
   "pytest>=8",
   "pytest-asyncio>=0.23",
@@ -88,7 +90,7 @@ warn_unused_ignores = true
 files = ["src/roark_device"]
 
 [[tool.mypy.overrides]]
-module = ["aiortc.*", "av.*", "sounddevice", "pvporcupine", "speexdsp", "gpiozero", "onnxruntime"]
+module = ["aiortc.*", "av.*", "sounddevice", "pvporcupine", "speexdsp", "gpiozero", "onnxruntime", "yaml"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]

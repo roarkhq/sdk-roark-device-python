@@ -1,0 +1,326 @@
+"""A virtual microphone and speaker: ``SoundDeviceAudio`` with the PortAudio streams replaced.
+
+For a headless simulator (``python -m roark_device.simulate``) and for ``run --audio virtual``.
+Only the two hardware streams are virtual. A thread calls the same ``_on_input`` and
+``_on_output`` callbacks PortAudio would, every 20 ms on a real-time clock, so the queueing,
+the resampling, half-duplex's ``is_playing`` and the echo reference all run the real code.
+
+- The microphone plays a ``MicSource`` (16 kHz mono int16 by default, or any ``input_rate``).
+  ``Timeline`` is the usual one: WAV clips and silences, gates that hold the microphone
+  silent until something happened (the edge connected, the call started), and an optional
+  noise bed under all of it.
+- The speaker keeps everything it would have played, silence included, so ``speaker.wav``
+  lines up with the microphone's clock. ``plays`` records each ``play()`` call (when, how
+  long, whether it was audible), for timings.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+import wave
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Protocol
+
+import numpy as np
+
+from roark_device.audio.aec import EchoCanceller
+from roark_device.audio.base import FRAME_MS, SAMPLE_RATE, Pcm, is_audible
+from roark_device.audio.resample import Resampler
+from roark_device.audio.sounddevice_io import DEFAULT_ECHO_TAIL_SECS, SoundDeviceAudio
+
+logger = logging.getLogger(__name__)
+
+# A USB speakerphone's usual rate: the agent's 48 kHz audio goes through the real resampler.
+DEFAULT_VIRTUAL_OUTPUT_RATE = 48_000
+
+
+def read_wav(path: str | Path, rate: int = SAMPLE_RATE) -> Pcm:
+    """A 16-bit PCM WAV as mono int16 at ``rate`` (channels averaged, resampled if needed)."""
+    with wave.open(str(path), "rb") as w:
+        if w.getsampwidth() != 2:
+            raise ValueError(f"{path}: only 16-bit PCM WAV is supported")
+        channels, source_rate = w.getnchannels(), w.getframerate()
+        pcm = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16)
+    if channels > 1:
+        pcm = pcm.reshape(-1, channels).mean(axis=1).astype(np.int16)
+    if source_rate != rate:
+        pcm = Resampler(source_rate, rate)(pcm)
+    return pcm.astype(np.int16)
+
+
+def write_wav(path: str | Path, pcm: Pcm, rate: int) -> None:
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(path), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(pcm.astype(np.int16).tobytes())
+
+
+class MicSource(Protocol):
+    def read(self, samples: int, now: float) -> Pcm:
+        """The next ``samples`` of microphone audio; ``now`` is seconds since the mic started."""
+        ...
+
+
+@dataclass
+class Clip:
+    """Audio the microphone plays once. ``kind`` and ``name`` are for the run summary."""
+
+    pcm: Pcm
+    kind: str = "audio"
+    name: str = ""
+
+
+@dataclass
+class Silence:
+    secs: float
+
+
+@dataclass
+class Gate:
+    """The microphone stays silent (the noise bed goes on) until ``ready()``, or ``timeout``."""
+
+    name: str
+    ready: Callable[[], bool]
+    timeout_secs: float = 60.0
+
+
+Step = Clip | Silence | Gate
+
+
+@dataclass
+class StepLog:
+    index: int
+    kind: str
+    name: str
+    started_at: float
+    ended_at: float | None = None
+    # A clip: when its last audible 20 ms ended (the last word), on the microphone's clock.
+    last_audible_at: float | None = None
+    timed_out: bool = False
+
+
+def last_audible_secs(pcm: Pcm, rate: int) -> float:
+    """Where the last audible 20 ms frame of ``pcm`` ends, in seconds from its start."""
+    n = rate * FRAME_MS // 1000
+    for end in range(pcm.size - pcm.size % n, 0, -n):
+        if is_audible(pcm[end - n : end]):
+            return min(pcm.size, end) / rate
+    return 0.0
+
+
+class Timeline:
+    """Clips, silences and gates in order, then silence; an optional looped noise bed under all."""
+
+    def __init__(
+        self,
+        steps: list[Step],
+        *,
+        rate: int = SAMPLE_RATE,
+        noise: Pcm | None = None,
+        noise_gain_db: float = 0.0,
+    ) -> None:
+        self.steps = steps
+        self.rate = rate
+        self._noise = None if noise is None or noise.size == 0 else noise.astype(np.float32)
+        self._noise_gain = 10 ** (noise_gain_db / 20)
+        self._noise_pos = 0
+        self._index = 0
+        self._offset = 0  # samples into the current clip or silence
+        self._gate_started: float | None = None
+        self.log: list[StepLog] = []
+        self._lock = threading.Lock()
+
+    @property
+    def done(self) -> bool:
+        return self._index >= len(self.steps)
+
+    def _begin(self, now: float) -> StepLog:
+        step = self.steps[self._index]
+        if self.log and self.log[-1].index == self._index:
+            return self.log[-1]
+        if isinstance(step, Clip):
+            entry = StepLog(self._index, step.kind, step.name, now)
+        elif isinstance(step, Silence):
+            entry = StepLog(self._index, "silence", f"{step.secs:g}s", now)
+        else:
+            entry = StepLog(self._index, "gate", step.name, now)
+        self.log.append(entry)
+        return entry
+
+    def _advance(self, now: float) -> None:
+        self.log[-1].ended_at = now
+        self._index += 1
+        self._offset = 0
+        self._gate_started = None
+
+    def read(self, samples: int, now: float) -> Pcm:
+        with self._lock:
+            out = np.zeros(samples, dtype=np.int16)
+            filled = 0
+            while filled < samples and not self.done:
+                step = self.steps[self._index]
+                at = now + filled / self.rate
+                entry = self._begin(at)
+                if isinstance(step, Gate):
+                    if self._gate_started is None:
+                        self._gate_started = at
+                    if step.ready():
+                        self._advance(at)
+                        continue
+                    if at - self._gate_started >= step.timeout_secs:
+                        entry.timed_out = True
+                        logger.warning("Gate %r timed out after %gs", step.name, step.timeout_secs)
+                        self._advance(at)
+                        continue
+                    break  # silent until the next block
+                if isinstance(step, Silence):
+                    total = round(step.secs * self.rate)
+                    take = min(samples - filled, total - self._offset)
+                else:
+                    total = step.pcm.size
+                    take = min(samples - filled, total - self._offset)
+                    out[filled : filled + take] = step.pcm[self._offset : self._offset + take]
+                    if self._offset == 0:
+                        entry.last_audible_at = at + last_audible_secs(step.pcm, self.rate)
+                self._offset += take
+                filled += take
+                if self._offset >= total:
+                    self._advance(now + filled / self.rate)
+            if self._noise is not None:
+                idx = (self._noise_pos + np.arange(samples)) % self._noise.size
+                self._noise_pos = int((self._noise_pos + samples) % self._noise.size)
+                mixed = out.astype(np.float32) + self._noise[idx] * self._noise_gain
+                out = np.clip(mixed, -32768, 32767).astype(np.int16)
+            return out
+
+
+@dataclass
+class PlayRecord:
+    at: float  # seconds since the mic started
+    secs: float
+    sample_rate: int
+    audible: bool
+
+
+@dataclass
+class _Capture:
+    chunks: list[bytes] = field(default_factory=list)
+
+
+class VirtualAudio(SoundDeviceAudio):
+    """``SoundDeviceAudio`` on virtual streams: a ``MicSource`` in, a recording speaker out."""
+
+    def __init__(
+        self,
+        mic: MicSource | None = None,
+        *,
+        input_rate: int = SAMPLE_RATE,
+        output_rate: int = DEFAULT_VIRTUAL_OUTPUT_RATE,
+        echo_canceller: EchoCanceller | None = None,
+        echo_tail_secs: float = DEFAULT_ECHO_TAIL_SECS,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        super().__init__(
+            input_device="virtual",
+            output_device="virtual",
+            input_rate=input_rate,
+            output_rate=output_rate,
+            echo_canceller=echo_canceller,
+            echo_tail_secs=echo_tail_secs,
+        )
+        self.mic = mic or Timeline([], rate=input_rate)
+        self._clock = clock
+        self._thread: threading.Thread | None = None
+        self._halt = threading.Event()
+        self._t0: float | None = None
+        self._captured_mic = _Capture()
+        self._captured_out = _Capture()
+        self.plays: list[PlayRecord] = []
+
+    @property
+    def t0(self) -> float | None:
+        """The clock's value when the microphone started (time 0 of the run)."""
+        return self._t0
+
+    def now(self) -> float:
+        """Seconds since the microphone started (0 before it has)."""
+        return 0.0 if self._t0 is None else self._clock() - self._t0
+
+    async def start(self) -> None:
+        import asyncio
+
+        if self._thread is not None:
+            return
+        self._loop = asyncio.get_running_loop()
+        self._captured = asyncio.Queue(maxsize=100)
+        self._to_16k = Resampler(self.input_rate, SAMPLE_RATE)
+        self._ref_to_16k = Resampler(self.output_rate, SAMPLE_RATE)
+        self._halt.clear()
+        self._in_stream = self._out_stream = "virtual"
+        self._t0 = self._clock()
+        self._thread = threading.Thread(target=self._pace, name="virtual-audio", daemon=True)
+        self._thread.start()
+        logger.info(
+            "Virtual audio started: input at %d Hz, output at %d Hz",
+            self.input_rate,
+            self.output_rate,
+        )
+
+    async def stop(self) -> None:
+        self._halt.set()
+        if self._thread is not None:
+            self._thread.join(timeout=1.0)
+        self._thread = None
+        self._in_stream = self._out_stream = None
+
+    def _pace(self) -> None:
+        """What PortAudio's callbacks would do: one 20 ms block each way, on a real-time clock."""
+        in_block = self.input_rate * FRAME_MS // 1000
+        out_block = self.output_rate * FRAME_MS // 1000
+        assert self._t0 is not None
+        n = 0
+        while not self._halt.is_set():
+            due = self._t0 + n * FRAME_MS / 1000
+            wait = due - self._clock()
+            if wait > 0:
+                time.sleep(wait)
+            now = n * FRAME_MS / 1000
+            try:
+                pcm = self.mic.read(in_block, now)
+                data = pcm.astype(np.int16).tobytes()
+                self._captured_mic.chunks.append(data)
+                self._on_input(data, in_block, None, None)
+                out = bytearray(out_block * 2)
+                self._on_output(memoryview(out), out_block, None, None)
+                self._captured_out.chunks.append(bytes(out))
+            except Exception:
+                logger.exception("Virtual audio block failed")
+            n += 1
+
+    def play(self, pcm: Pcm, sample_rate: int) -> None:
+        self.plays.append(
+            PlayRecord(self.now(), pcm.size / sample_rate, sample_rate, is_audible(pcm))
+        )
+        super().play(pcm, sample_rate)
+
+    # --- what was heard and played -----------------------------------------------------------
+
+    def mic_pcm(self) -> Pcm:
+        return np.frombuffer(b"".join(self._captured_mic.chunks), dtype=np.int16)
+
+    def speaker_pcm(self) -> Pcm:
+        return np.frombuffer(b"".join(self._captured_out.chunks), dtype=np.int16)
+
+    def save(self, directory: str | Path) -> dict[str, Any]:
+        """Write ``mic.wav`` and ``speaker.wav`` into ``directory``; their paths."""
+        directory = Path(directory)
+        mic, speaker = directory / "mic.wav", directory / "speaker.wav"
+        write_wav(mic, self.mic_pcm(), self.input_rate)
+        write_wav(speaker, self.speaker_pcm(), self.output_rate)
+        return {"mic": str(mic), "speaker": str(speaker)}

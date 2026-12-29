@@ -6,6 +6,27 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Added
+
+- A device simulator: `python -m roark_device.simulate --scenario <file>` runs the real
+  device loop headless (`RoarkDevice.run(once=True)`, the real openWakeWord engine, the
+  pre-wake buffer and pre-roll, half-duplex, resampling, Opus over WebRTC, the edge link in
+  persistent mode) on a virtual microphone and speaker, and writes `summary.json`,
+  `mic.wav` and `speaker.wav` into an output directory. The summary has pass or fail per
+  expectation (wake, session, agent audio) and timings: wake to session open, wake to the
+  edge's `wake_ack` and `conversation_started`, and last word to first agent audio.
+  Scenarios (format v0, YAML or JSON) are a timeline of silences, WAV clips, macOS `say`
+  phrases and waits (`edge`, `in_call`, `agent_done`), with an optional noise bed.
+  `--offline` stops at the wake, with no network or credentials. `--edge-ticket-cmd` takes
+  edge tokens from a command (a staging edge's dev tokens).
+- A virtual audio backend: `audio_backend = "virtual"` in roark-device.toml, or `--audio
+  virtual --mic-wav <wav> --capture-dir <dir>` on `run` and `test-mic`
+  (`roark_device.audio.virtual.VirtualAudio`). Only the PortAudio streams are replaced: a
+  thread calls the same callbacks every 20 ms on a real-time clock, so everything above
+  them is the `SoundDeviceAudio` code.
+- `python -m roark_device.simulate.fixtures`: wake-word clips made with macOS `say` (12
+  voices, 2 rates) and negatives, scored on the real engine.
+
 ## [0.5.0] - 2026-12-29
 
 ### Added

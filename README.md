@@ -181,7 +181,7 @@ See [`examples/basic.py`](examples/basic.py).
 
 ### Pieces you can swap
 
-- **Audio:** anything implementing `roark_device.audio.AudioIO` (16 kHz mono int16 frames in, audio at any rate out). `SoundDeviceAudio` is the default. `MemoryAudio` scripts a microphone for tests.
+- **Audio:** anything implementing `roark_device.audio.AudioIO` (16 kHz mono int16 frames in, audio at any rate out). `SoundDeviceAudio` is the default. `MemoryAudio` scripts a microphone for tests. `VirtualAudio` is `SoundDeviceAudio` on virtual streams (a real-time scripted mic, a recording speaker), for the [simulator](#simulator-the-whole-device-headless).
 - **Wake word:** anything implementing `WakeWordEngine` (`feed(frame) -> bool`, `reset()`). The options are listed below.
   - `OpenWakeWordEngine` is the default. It runs openWakeWord's ONNX models on onnxruntime.
   - `PushToTalk` triggers on Enter (`listen_keyboard()`), a GPIO button (`listen_gpio(17)`, `[gpio]` extra), or `press()` from your own code.
@@ -407,6 +407,87 @@ The eval reads the same configuration as `run`: `ROARK_API_KEY`, `ROARK_AGENT_ID
 | `130` | Interrupted |
 
 Each scenario is a billed call, like any other. Keep CI suites short, and run `--check` on every push and the calls on a schedule or before a release.
+
+## Simulator: the whole device, headless
+
+`python -m roark_device.simulate` runs the real device loop on a virtual microphone and speaker,
+from a scenario file, and judges what happened. Only the two audio streams are virtual: a thread
+calls the same callbacks PortAudio would, every 20 ms on a real-time clock. The wake word engine
+(openWakeWord), the pre-wake buffer, the pre-roll, half-duplex, the resampling and the call itself
+(Opus over WebRTC, the edge link in persistent mode) are the code that runs on a Pi.
+
+```bash
+pip install 'roark-device[wakeword,sim]'
+
+# The wake loop alone: no network, no credentials.
+python -m roark_device.simulate --scenario sim/scenarios/offline-wake.yaml --offline
+
+# End to end, in persistent mode against an edge that takes dev tokens from a command.
+python -m roark_device.simulate --scenario sim/scenarios/positive.yaml \
+  --edge-url wss://edge.example/v1/device/connect --ice-server stun:stun.cloudflare.com:3478 \
+  --edge-ticket-cmd 'python3 mint.py --device {device_id}'
+
+# Or the usual way: ROARK_API_KEY and ROARK_AGENT_ID, mint and join (add --persistent for the edge).
+python -m roark_device.simulate --scenario sim/scenarios/positive.yaml
+```
+
+Each run writes into `--out` (default `sim-runs/<scenario>-<time>/`):
+
+| File | What it holds |
+|---|---|
+| `summary.json` | Pass or fail per expectation, the device's states, the wake score, the session (path, conversation id, end reason), timings, the transcript |
+| `mic.wav` | What the microphone heard, at the virtual mic's rate |
+| `speaker.wav` | What the speaker played (earcons and the agent), on the same clock |
+
+Timings, in seconds on the microphone's clock: the wake detection, wake to session open, wake to
+the edge's `wake_ack` and `conversation_started`, wake to the first agent audio, and the last word
+of the last utterance to the first agent audio. Exit code 0 when every expectation held, 1 when
+one did not, 78 on a configuration problem. `--edge-url`, `--edge-ticket-cmd` and `--ice-server`
+can also come from `ROARK_SIM_EDGE_URL`, `ROARK_SIM_EDGE_TICKET_CMD` and `ROARK_SIM_ICE_SERVERS`.
+The ticket command prints a token (or JSON with `token`, and optionally `edgeUrl` and
+`iceServers`); `{device_id}` in it is replaced. The token is never logged.
+
+### Scenario format (v0)
+
+YAML (with the `sim` extra) or JSON. Paths are relative to the file; unknown keys are refused.
+
+```yaml
+name: hey-jarvis-positive
+wake_word: hey_jarvis            # optional, else the configured one
+noise: {file: cafe.wav, gain_db: -20}   # optional, looped under everything
+timeline:
+  - wait: edge                   # mic silent until the edge link is up (persistent mode)
+  - silence: 1.5
+  - wake: {say: "Hey Jarvis", voice: Samantha, rate: 140}   # macOS say, cached
+  - silence: 0.6                 # into the pre-roll, as a person would
+  - utterance: utterance.wav     # any 16-bit PCM WAV, resampled to 16 kHz mono
+  - wait: agent_done             # until the agent has answered and gone quiet for 3 s
+    timeout_secs: 45
+expect:
+  wake: true                     # false for a negative case: it must not fire
+  session: true
+  agent_audio: true              # the agent's voice came back, not silent
+timeout_secs: 120
+```
+
+Steps: `silence: <secs>`; `wake`, `utterance` or `audio` with a WAV path, `{file: ...}`, or
+`{say: <text>, voice, rate}`; `wait: edge | in_call | agent_done | idle`, with `timeout_secs`
+(default 60). When the timeline is done the simulator ends a call in progress
+(`end_call()`), or, with no call, listens 3 s more before it judges.
+[`sim/scenarios/`](sim/scenarios) has a positive and a negative case, and an offline wake check.
+
+### Wake-word fixtures
+
+`python -m roark_device.simulate.fixtures` says "Hey Jarvis" in 12 macOS voices at two rates,
+plus four other phrases, and scores each on the real engine as the device hears it. `--score
+<dir>` scores your own recordings instead (files named `neg*.wav` are the negatives).
+
+### Virtual audio on `run`
+
+`roark-device run --audio virtual --mic-wav hey_jarvis.wav --capture-dir out/` (or
+`audio_backend = "virtual"`, `virtual_mic`, `virtual_capture_dir` in roark-device.toml) runs the
+normal command with the virtual backend: the microphone plays the WAV, then silence, and
+`mic.wav` and `speaker.wav` land in `out/` at exit.
 
 ## Footprint and arm64
 

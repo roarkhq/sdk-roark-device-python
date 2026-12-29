@@ -1,0 +1,14 @@
+# A phrase that is not the wake word: nothing may wake, no session may open.
+name: not-the-wake-word
+wake_word: hey_jarvis
+timeline:
+  - wait: edge
+  - silence: 1.5
+  - audio: {say: "Hey Marvin, what is the weather like today?", voice: Samantha, rate: 140}
+  - silence: 1.0
+  - audio: {say: "Hey Siri, play some jazz in the kitchen.", voice: Daniel, rate: 180}
+  - silence: 2.0
+expect:
+  wake: false
+  session: false
+timeout_secs: 60

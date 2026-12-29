@@ -23,6 +23,7 @@ from roark_device.signaling import DEFAULT_BASE_URL
 from roark_device.wakeword.models import DEFAULT_WAKE_WORD
 
 CONFIG_FILENAME = "roark-device.toml"
+AUDIO_BACKENDS = ("sounddevice", "virtual")
 
 DEFAULT_STOP_PHRASES: tuple[str, ...] = ("stop listening", "goodbye", "hang up", "that's all")
 
@@ -55,6 +56,13 @@ class DeviceConfig:
     push_to_talk_gpio: int | None = None
     porcupine_access_key: str | None = None
     porcupine_keywords: list[str] = field(default_factory=lambda: ["porcupine"])
+
+    # "sounddevice" (PortAudio, the default) or "virtual": a virtual microphone that plays
+    # virtual_mic (a WAV, then silence) at real-time pace, and a speaker that records. At exit
+    # both are written to virtual_capture_dir (mic.wav, speaker.wav). roark_device.audio.virtual.
+    audio_backend: str = "sounddevice"
+    virtual_mic: str | None = None
+    virtual_capture_dir: str | None = None
 
     input_device: int | str | None = None
     output_device: int | str | None = None
@@ -139,6 +147,7 @@ _ENV: dict[str, str] = {
     "ROARK_BASE_URL": "base_url",
     "ROARK_WAKE_WORD": "wake_word",
     "ROARK_TIMEZONE": "timezone",
+    "ROARK_AUDIO_BACKEND": "audio_backend",
     "PICOVOICE_ACCESS_KEY": "porcupine_access_key",
 }
 
@@ -213,6 +222,10 @@ def load_config(path: str | Path | None = None, **overrides: Any) -> DeviceConfi
     )
     config.source = chosen
     config.sections = sections
+    if config.audio_backend not in AUDIO_BACKENDS:
+        raise ConfigError(
+            f"audio_backend: {config.audio_backend!r} is not one of {', '.join(AUDIO_BACKENDS)}"
+        )
     if config.connect_attempts < 1:
         raise ConfigError("connect_attempts must be at least 1")
     if config.timezone is not None:

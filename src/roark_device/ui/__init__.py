@@ -81,84 +81,27 @@ class Captions:
 
     Partials grow and are replaced in place; a final closes the turn. ``turn`` starts at 1
     in each call (``reset``).
-
-    ``strip_stale_prefix``: on gpt-live, Roark's agent service can put the user's earlier
-    turns in front of a new turn's partials. That shape always starts with a partial that
-    only repeats earlier turns (the late final re-sent on its own), then partials made of
-    those turns, a space and the new words. So a turn is cut only when it follows such a
-    repeat, and only when its first message starts with that run of earlier turns followed
-    by a space; the decision holds for the whole turn. Anything else, such as "No" then
-    "No, cancel it", is left alone.
-
-    Known risk: a runtime whose user partials grow word by word can produce the same shape
-    on clean input, when a new turn's partials pass through exactly an earlier turn ("Yes",
-    then "Yes please"); that turn loses its first words. The two cannot be told apart, so
-    the flag stays only until PR 586 is in production; turn it off for agents that are not
-    on gpt-live.
     """
 
-    # TODO: drop strip_stale_prefix once app-agent-service PR 586, which stops gpt-live user
-    # partials carrying earlier turns, is in production. On clean captions it can only hurt.
-    def __init__(self, *, strip_stale_prefix: bool = True) -> None:
-        self.strip_stale_prefix = strip_stale_prefix
+    def __init__(self) -> None:
         self.reset()
 
     def reset(self) -> None:
         self._turn = 0
         self._open: str | None = None  # the role whose turn is open
-        self._said: list[str] = []  # the user's earlier turns this call
-        self._partial = ""
-        self._repeat: str | None = None  # earlier turns just re-sent alone, as a partial
-        self._stale: str | None = None  # what is cut from this turn, decided on its first message
-
-    def _runs(self) -> list[str]:
-        """The runs of earlier user turns that end at the most recent one, longest first."""
-        return [" ".join(self._said[i:]) for i in range(len(self._said))]
-
-    @staticmethod
-    def _after(text: str, prefix: str) -> str | None:
-        """``text`` without ``prefix`` and the space after it, or None when it does not start so."""
-        if not text.startswith(prefix + " "):
-            return None
-        return text[len(prefix) :].lstrip(" ") or None
 
     def feed(self, role: str, text: str, final: bool) -> dict[str, Any] | None:
         """The caption message for one transcript event, or None when there is nothing to show."""
         text = text.strip()
         if not text:
             return None
-        new_turn = self._open != role
-        if role == "user" and self.strip_stale_prefix:
-            if new_turn and not final and text in self._runs():
-                self._repeat = text  # wait for the turn's next message
-                return None
-            if new_turn:
-                self._stale = None
-                if self._repeat is not None and self._after(text, self._repeat) is not None:
-                    self._stale = self._repeat
-                self._repeat = None
-            if self._stale is not None:
-                if text == self._stale:
-                    return None
-                text = self._after(text, self._stale) or text
-        if new_turn:
-            self._close()
+        if self._open != role:
             self._turn += 1
             self._open = role
         msg = {"type": "transcript", "role": role, "turn": self._turn, "text": text, "final": final}
         if final:
-            if role == "user":
-                self._said.append(text)
-            self._open, self._partial = None, ""
-        else:
-            self._partial = text
+            self._open = None
         return msg
-
-    def _close(self) -> None:
-        # A user turn that ends with no final (not every model sends one) still counts as said.
-        if self._open == "user" and self._partial:
-            self._said.append(self._partial)
-        self._open, self._partial = None, ""
 
 
 class LevelAudio:
@@ -257,7 +200,6 @@ class DeviceUI:
         hint: str | None = None,
         origins: Iterable[str] = (),
         token: str | None = None,
-        strip_stale_prefix: bool = True,
     ) -> None:
         self.host = host
         self.port = port
@@ -273,7 +215,7 @@ class DeviceUI:
         self.token = token or None
         self.state = "idle"
         self.call = 0  # goes up with each call; captions' turn ids start again at 1
-        self.captions = Captions(strip_stale_prefix=strip_stale_prefix)
+        self.captions = Captions()
         self.device: RoarkDevice | None = None
         self.audio: LevelAudio | None = None
         # Called on taps from the page; by default they start and end calls on the device.

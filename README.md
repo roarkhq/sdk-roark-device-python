@@ -187,6 +187,59 @@ See [`examples/basic.py`](examples/basic.py).
   - `PushToTalk` triggers on Enter (`listen_keyboard()`), a GPIO button (`listen_gpio(17)`, `[gpio]` extra), or `press()` from your own code.
   - `PorcupineEngine` uses Picovoice Porcupine (`[porcupine]` extra and a Picovoice access key).
 
+## A screen for the device
+
+`roark-device run --ui` (or `ui = true` in roark-device.toml) serves a screen at
+`http://localhost:8787`: an orb that follows the microphone and the speaker, live captions,
+action chips, confirmation cards, toasts and timers. Open it full screen in a kiosk browser on
+the device, for example `chromium --kiosk http://localhost:8787`. A tap on the orb starts a call
+and a tap during one ends it. Nothing in it goes through the cloud.
+
+To put it over a page of your own (a dashboard, a kiosk app), load the element from the device:
+
+```html
+<script src="http://localhost:8787/roark-device-ui.js"></script>
+<roark-device-ui mode="overlay"></roark-device-ui>
+```
+
+`mode="overlay"` stays invisible while idle. Theme it with the CSS properties `--roark-font`,
+`--roark-accent` and `--roark-bottom`.
+
+A tap opens the microphone, so the stream is guarded. It listens on 127.0.0.1, and a browser
+page may join it only from the device's own page or an origin in `ui_origins` (list the
+dashboard that embeds the element, e.g. `ui_origins = ["http://homeassistant.local:8123"]`).
+If other machines should reach it (`ui_host = "0.0.0.0"`), also set `ui_token` and open
+`http://<device>:8787/?token=<ui_token>`.
+
+From Python, and to show your own chips and cards from a tool:
+
+```python
+from roark_device.ui import DeviceUI
+
+ui = DeviceUI()
+device = RoarkDevice(api_key, agent_id, audio=ui.wrap_audio(audio))
+ui.attach(device)
+
+
+@device.tool
+async def set_light(name: str, on: bool) -> str:
+    ui.action("light", "Turning on" if on else "Turning off", detail=name, icon="light")
+    ...
+    ui.action(
+        "light", "Turned on" if on else "Turned off", detail=name, icon="light", status="done"
+    )
+    return "done"
+
+
+async with ui:
+    await device.run()
+```
+
+The page is one client of a small, versioned event stream at `ws://localhost:8787/events`
+(see [`src/roark_device/ui/PROTOCOL.md`](src/roark_device/ui/PROTOCOL.md)), so a screen of your
+own, in any toolkit, can read the same stream. Captions arrive one per turn, with only that
+turn's words.
+
 ## Wake words
 
 The default engine runs [openWakeWord](https://github.com/dscripka/openWakeWord)'s pre-trained models directly on onnxruntime, with its exact streaming pipeline. The `openwakeword` package itself is not used: it requires `tflite-runtime` on Linux, which has no wheels for Python 3.12 or later. The models (about 5 MB) download on first use, or ahead of time with `roark-device download-models`, into `~/.cache/roark-device/openwakeword` (`$ROARK_DEVICE_MODEL_DIR` overrides). Each file's SHA-256 is checked.

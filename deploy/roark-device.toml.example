@@ -26,6 +26,14 @@ half_duplex = true
 echo_cancellation = false         # needs the [aec] extra
 earcons = true
 
+# A screen: open http://localhost:8787 in a kiosk browser on the device (or `run --ui`).
+# ui_host = "0.0.0.0" lets other machines on the network open it, and start calls: set
+# ui_token too, and open http://<device>:8787/?token=<ui_token>.
+ui = false
+ui_port = 8787
+# ui_origins = ["http://homeassistant.local:8123"]   # pages that embed <roark-device-ui>
+# ui_token = "a long random string"
+
 silence_timeout_secs = 30
 max_call_secs = 600
 stop_phrases = ["stop listening", "goodbye", "hang up", "that's all"]

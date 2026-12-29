@@ -191,6 +191,14 @@ async def _run(config: DeviceConfig, *, keyboard: bool, once: bool) -> int:
     tools = load_all(config.tools, config, max_tools=tool_limit(config))
     audio = build_audio(config)
     engine = build_wake_word(config, keyboard=keyboard)
+    ui = None
+    if config.ui:
+        from roark_device.ui import DeviceUI
+
+        ui = DeviceUI(
+            config.ui_host, config.ui_port, origins=config.ui_origins, token=config.ui_token
+        )
+        audio = ui.wrap_audio(audio)
     device = RoarkDevice.from_config(
         config,
         audio=audio,
@@ -207,7 +215,12 @@ async def _run(config: DeviceConfig, *, keyboard: bool, once: bool) -> int:
     print(_local_time_line(config.timezone), file=sys.stderr)
     if engine.name != "push-to-talk":
         print(f"Listening for “{engine.name.replace('_', ' ')}”. Ctrl+C to quit.", file=sys.stderr)
-    return await run_device(device, once=once)
+    if ui is None:
+        return await run_device(device, once=once)
+    ui.attach(device)
+    async with ui:
+        print(f"Screen: {ui.url}", file=sys.stderr)
+        return await run_device(device, once=once)
 
 
 async def _test_mic(config: DeviceConfig, seconds: float, *, wake: bool) -> int:
@@ -361,6 +374,11 @@ def _parser() -> argparse.ArgumentParser:
         help="hold a lasting connection to Roark's device edge (falls back to the usual path)",
     )
     run.add_argument(
+        "--ui",
+        action="store_true",
+        help="serve a screen for the device at http://localhost:8787 (see ui_port)",
+    )
+    run.add_argument(
         "--full-duplex",
         action="store_true",
         help="keep the microphone open while the agent speaks "
@@ -442,6 +460,8 @@ def main(argv: list[str] | None = None) -> int:
                 overrides["warm_session"] = True
             if args.persistent:
                 overrides["persistent"] = True
+            if args.ui:
+                overrides["ui"] = True
         config = load_config(args.config, **overrides)
         if args.command in ("run", "eval") and args.tools:
             config.tools = [*config.tools, *args.tools]

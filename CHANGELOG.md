@@ -6,6 +6,14 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [Unreleased]
+
+### Added
+
+- `python -m roark_device.simulate.fixtures --phrase "Hey Roark"`: the wake clips say that
+  phrase instead of "Hey Jarvis", so a model of your own (`--wake-word my_model.onnx`) is
+  scored on the same voices, rates and negatives.
+
 ## [0.6.0] - 2026-12-30
 
 ### Added

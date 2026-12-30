@@ -488,3 +488,17 @@ async def test_run_simulation_binds_the_bridges_planned_steps(tmp_path):
     assert s["timeline"][0]["wait"] == "edge" and "timed_out" not in s["timeline"][0]
     assert s["timeline"][0]["ended_at"] == 0.0
     assert s["timeline"][2]["wake"] == "wake recording"
+
+
+def test_fixture_phrase_is_what_the_wake_clips_say(tmp_path, monkeypatch):
+    from roark_device.simulate import fixtures
+
+    def render(self, cache):
+        return cache / f"{self.text}-{self.voice}-{self.rate}.wav"
+
+    monkeypatch.setattr(fixtures.SayAudio, "render", render)
+    clips = fixtures.make_fixtures(tmp_path, "Hey Roark")
+    wakes = [label for _, positive, label in clips if positive]
+    assert len(wakes) == len(fixtures.VOICES) * len(fixtures.RATES)
+    assert all(label.startswith("'Hey Roark'") for label in wakes)
+    assert sum(not positive for _, positive, _ in clips) == len(fixtures.NEGATIVE_PHRASES)

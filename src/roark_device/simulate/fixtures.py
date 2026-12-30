@@ -2,6 +2,7 @@
 
     python -m roark_device.simulate.fixtures --out sim-runs/fixtures
     python -m roark_device.simulate.fixtures --score my-recordings/
+    python -m roark_device.simulate.fixtures --wake-word my_model.onnx --phrase "Hey Roark"
 
 Each clip is scored as the device hears it (1 s of silence either side, fed in 20 ms frames)
 by the real openWakeWord engine. Exit code 0 when at least one wake clip fires and no
@@ -67,8 +68,8 @@ def score_clip(engine: object, pcm: Pcm) -> tuple[float, bool]:
     return best, fired
 
 
-def make_fixtures(out: Path) -> list[tuple[Path, bool, str]]:
-    says = [(SayAudio(WAKE_PHRASE, v, r), True) for v in VOICES for r in RATES]
+def make_fixtures(out: Path, phrase: str = WAKE_PHRASE) -> list[tuple[Path, bool, str]]:
+    says = [(SayAudio(phrase, v, r), True) for v in VOICES for r in RATES]
     says += [
         (SayAudio(t, VOICES[i % len(VOICES)], 160), False) for i, t in enumerate(NEGATIVE_PHRASES)
     ]
@@ -84,6 +85,9 @@ def main(argv: list[str] | None = None) -> int:
         "--score", metavar="DIR", help="score the WAVs in DIR instead (neg*.wav are negatives)"
     )
     p.add_argument("--wake-word", default="hey_jarvis")
+    p.add_argument(
+        "--phrase", default=WAKE_PHRASE, help="what the wake clips say, for your own model"
+    )
     p.add_argument("--threshold", type=float, default=0.5)
     args = p.parse_args(argv)
 
@@ -93,7 +97,7 @@ def main(argv: list[str] | None = None) -> int:
         found = sorted(Path(args.score).glob("*.wav"))
         clips = [(f, not f.name.startswith("neg"), f.name) for f in found]
     else:
-        clips = make_fixtures(Path(args.out))
+        clips = make_fixtures(Path(args.out), args.phrase)
     engine = OpenWakeWordEngine(args.wake_word, threshold=args.threshold)
     scores = []
     for path, positive, label in clips:

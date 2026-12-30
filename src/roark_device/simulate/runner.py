@@ -29,6 +29,7 @@ from roark_device.audio.virtual import (
     PlayRecord,
     Silence,
     Step,
+    Stream,
     Timeline,
     VirtualAudio,
     read_wav,
@@ -172,6 +173,25 @@ def build_timeline(
     return Timeline(steps, noise=noise, noise_gain_db=noise_gain or 0.0), described
 
 
+def timeline_of(steps: list[Step], scenario: SimScenario) -> tuple[Timeline, list[dict[str, Any]]]:
+    """A timeline from steps given in code, with the scenario's noise bed."""
+    described: list[dict[str, Any]] = []
+    for step in steps:
+        if isinstance(step, Silence):
+            described.append({"silence": step.secs})
+        elif isinstance(step, Gate):
+            described.append({"wait": step.name})
+        elif isinstance(step, Stream):
+            described.append({"stream": step.name})
+        else:
+            described.append({step.kind: step.name, "secs": round(step.pcm.size / SAMPLE_RATE, 2)})
+    noise = None
+    if scenario.noise is not None:
+        noise = read_wav(scenario.noise.path, SAMPLE_RATE)
+    gain = scenario.noise.gain_db if scenario.noise is not None else 0.0
+    return Timeline(list(steps), noise=noise, noise_gain_db=gain), described
+
+
 def _call_over(recorder: Recorder) -> bool:
     return recorder.result is not None
 
@@ -210,10 +230,16 @@ async def run_simulation(
     cache: Path | None = None,
     echo: Callable[[str], None] = print,
     wake_word: Any = None,
+    steps: list[Step] | None = None,
+    speaker_sink: Callable[[Any, int, float], None] | None = None,
 ) -> RunOutcome:
     """Run ``scenario`` and write its summary and audio into ``out_dir``.
 
     ``wake_word`` replaces the configured engine (tests); by default it is the real one.
+    ``steps`` (``roark_device.audio.virtual`` steps: ``Clip``, ``Silence``, ``Gate``,
+    ``Stream``) replace ``scenario.timeline``; the scenario then gives only its name,
+    expectations, timeout, wake word and noise bed. ``speaker_sink`` is
+    ``VirtualAudio(speaker_sink=...)``: every 20 ms speaker block, live.
     """
     from roark_device.cli import build_wake_word, check_wake_word
     from roark_device.client import DeviceState, RoarkDevice
@@ -225,7 +251,9 @@ async def run_simulation(
     if wake_word is None:
         check_wake_word(config)
     audio = VirtualAudio(
-        input_rate=config.input_rate or SAMPLE_RATE, output_rate=config.output_rate or 48_000
+        input_rate=config.input_rate or SAMPLE_RATE,
+        output_rate=config.output_rate or 48_000,
+        speaker_sink=speaker_sink,
     )
     recorder = Recorder(audio)
     engine = RecordingEngine(wake_word or build_wake_word(config, keyboard=False), recorder)
@@ -239,9 +267,12 @@ async def run_simulation(
             recorder.edge_connected_at = recorder.now()
         return ready
 
-    timeline, described = build_timeline(
-        scenario, recorder, cache=cache, offline=offline, edge_ready=edge_ready
-    )
+    if steps is not None:
+        timeline, described = timeline_of(steps, scenario)
+    else:
+        timeline, described = build_timeline(
+            scenario, recorder, cache=cache, offline=offline, edge_ready=edge_ready
+        )
     audio.mic = timeline
 
     def on_state(state: DeviceState) -> None:
@@ -384,7 +415,7 @@ def summarize(
         if segment.size:
             agent_level = round(dbfs(segment[np.abs(segment) > 0]) if np.any(segment) else -96.0, 1)
 
-    utterances = [s for s in timeline.log if s.kind == "utterance"]
+    utterances = [s for s in timeline.log if s.kind in ("utterance", "stream")]
     last_word = None
     if utterances and utterances[-1].last_audible_at is not None:
         last_word = round(utterances[-1].last_audible_at, 3)
@@ -443,7 +474,7 @@ def summarize(
     result = rec.result
     return {
         "scenario": scenario.name,
-        "scenario_file": str(scenario.path),
+        "scenario_file": None if scenario.path is None else str(scenario.path),
         "mode": "offline" if offline else "end_to_end",
         "passed": passed,
         "checks": checks,

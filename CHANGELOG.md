@@ -8,6 +8,20 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- Simulator, for driving it from code (a live persona, say):
+  - `Stream(source, name="stream")`, a timeline step in `roark_device.audio.virtual`. It
+    plays a live source (`read(samples, now)`, 16 kHz mono int16, and `done`) like a clip
+    that lasts until `source.done`, with zeros while nothing is queued. The summary logs it
+    as kind `stream`, and it counts as an utterance for the last-word timing.
+  - `VirtualAudio(speaker_sink=...)`, a live speaker tap. It is called with every 20 ms
+    output block (silence included), the output rate and the seconds since the mic
+    started. It runs on the virtual-audio thread, and its exceptions are logged and
+    swallowed.
+  - `run_simulation(..., steps=[...], speaker_sink=...)`. `steps` replace the scenario's
+    timeline. `SimScenario.of(name, expect=..., timeout_secs=..., wake_word=...)` builds a
+    scenario with no file. `run_simulation`, `RunOutcome` and `Expect` are exported from
+    `roark_device.simulate`.
+
 - A device simulator: `python -m roark_device.simulate --scenario <file>` runs the real
   device loop headless (`RoarkDevice.run(once=True)`, the real openWakeWord engine, the
   pre-wake buffer and pre-roll, half-duplex, resampling, Opus over WebRTC, the edge link in

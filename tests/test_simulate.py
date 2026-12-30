@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import shutil
 import sys
@@ -270,3 +271,220 @@ def test_the_real_model_fires_on_a_say_fixture_and_not_on_another_phrase(tmp_pat
     other = read_wav(SayAudio("What is the weather like today", "Samantha", 140).render(tmp_path))
     assert score_clip(engine, wake)[1]
     assert not score_clip(engine, other)[1]
+
+
+# --- streams, the speaker tap, programmatic runs -----------------------------------------------
+
+
+class QueueSource:
+    """A StreamSource fed from the test: queued chunks, then done once closed and drained."""
+
+    def __init__(self) -> None:
+        self.chunks: list[np.ndarray] = []
+        self.closed = False
+        self.reads: list[tuple[int, float]] = []
+
+    def push(self, pcm: np.ndarray) -> None:
+        self.chunks.append(pcm)
+
+    def read(self, samples: int, now: float) -> np.ndarray:
+        self.reads.append((samples, now))
+        out = np.zeros(samples, dtype=np.int16)
+        filled = 0
+        while self.chunks and filled < samples:
+            chunk = self.chunks[0]
+            take = min(samples - filled, chunk.size)
+            out[filled : filled + take] = chunk[:take]
+            filled += take
+            if take == chunk.size:
+                self.chunks.pop(0)
+            else:
+                self.chunks[0] = chunk[take:]
+        return out
+
+    @property
+    def done(self) -> bool:
+        return self.closed and not self.chunks
+
+
+def test_a_stream_zero_fills_until_audio_comes_and_ends_when_done():
+    from roark_device.audio.virtual import Stream
+
+    source = QueueSource()
+    after = tone(0.02)
+    timeline = Timeline([Silence(0.02), Stream(source, name="persona"), Clip(after, "audio", "a")])
+    assert not timeline.read(FRAME_SAMPLES, 0.0).any()  # the silence
+    assert not timeline.read(FRAME_SAMPLES, 0.02).any()  # the stream, nothing queued
+    assert not timeline.done and timeline.log[-1].kind == "stream"
+    spoken = tone(0.02)
+    source.push(spoken)
+    assert np.array_equal(timeline.read(FRAME_SAMPLES, 0.04), spoken)
+    assert not timeline.read(FRAME_SAMPLES, 0.06).any()  # drained, not done: zeros
+    source.closed = True
+    assert np.array_equal(timeline.read(FRAME_SAMPLES, 0.08), after)  # next step at once
+    assert timeline.done
+    stream = timeline.log[1]
+    assert (stream.kind, stream.name, stream.started_at, stream.ended_at) == (
+        "stream",
+        "persona",
+        0.02,
+        0.08,
+    )
+    assert stream.last_audible_at == pytest.approx(0.06)
+    assert source.reads[0] == (FRAME_SAMPLES, 0.02)
+
+
+def test_a_stream_short_or_long_read_is_padded_or_cut():
+    from roark_device.audio.virtual import Stream
+
+    class Odd:
+        done = False
+
+        def __init__(self, size: int) -> None:
+            self.size = size
+
+        def read(self, samples: int, now: float) -> np.ndarray:
+            return np.full(self.size, 1000, dtype=np.int16)
+
+    short = Timeline([Stream(Odd(100))]).read(FRAME_SAMPLES, 0.0)
+    assert short[:100].all() and not short[100:].any()
+    long = Timeline([Stream(Odd(1000))]).read(FRAME_SAMPLES, 0.0)
+    assert long.size == FRAME_SAMPLES and long.all()
+
+
+async def test_speaker_sink_gets_every_block_and_its_errors_are_swallowed(caplog):
+    blocks: list[tuple[int, int, float]] = []
+    calls = 0
+
+    def sink(pcm: np.ndarray, rate: int, now: float) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("sink broke")
+        blocks.append((pcm.size, rate, now))
+        assert pcm.dtype == np.int16
+
+    audio = VirtualAudio(Timeline([]), output_rate=48_000, speaker_sink=sink)
+    await audio.start()
+    audio.play(tone(0.1, rate=48_000), 48_000)
+    for _ in range(10):
+        await audio.read()
+    await audio.stop()
+    assert calls >= 9
+    assert all(size == 960 and rate == 48_000 for size, rate, _ in blocks)  # silence included
+    times = [now for _, _, now in blocks]
+    assert times[0] == 0.0
+    steps = [round(b - a, 3) for a, b in itertools.pairwise(times)]
+    assert set(steps) <= {0.02, 0.04}  # every 20 ms; 0.04 where the failing call was dropped
+    assert "speaker_sink failed" in caplog.text
+    # The capture is unaffected by the sink.
+    assert audio.speaker_pcm().size == calls * 960
+
+
+async def test_run_simulation_with_steps_replaces_the_timeline(tmp_path):
+    from roark_device.audio.virtual import Stream
+    from roark_device.simulate import Expect, SimScenario
+
+    source = QueueSource()
+    source.push(load_wav("wake_fixture.wav"))
+    source.closed = True
+    sunk: list[float] = []
+    scenario = SimScenario.of(
+        "programmatic", expect=Expect(wake=True), timeout_secs=20, wake_word="hey_jarvis"
+    )
+    assert scenario.path is None and scenario.timeline == []
+    engine = OpenWakeWordEngine("hey_jarvis", runtime=LoudnessRuntime())
+    outcome = await run_simulation(
+        scenario,
+        DeviceConfig(),
+        tmp_path / "out",
+        offline=True,
+        wake_word=engine,
+        echo=lambda _: None,
+        steps=[Silence(0.3), Stream(source, name="persona")],
+        speaker_sink=lambda pcm, rate, now: sunk.append(now),
+    )
+    s = outcome.summary
+    assert outcome.passed, s
+    assert s["scenario"] == "programmatic" and s["scenario_file"] is None
+    assert [next(iter(step)) for step in s["timeline"]] == ["silence", "stream"]
+    assert s["timeline"][1]["stream"] == "persona"
+    assert s["timings_secs"]["wake_detected"] > 0.3
+    assert sunk and sunk[0] == 0.0
+
+
+def test_named_waits_in_steps_are_bound_and_the_callers_steps_left_alone():
+    from roark_device.audio.virtual import Wait
+    from roark_device.simulate import SimScenario
+    from roark_device.simulate.runner import timeline_of
+
+    asked: list[tuple[int, str]] = []
+    ready = {"edge": False}
+
+    def waiter(i: int, until: str):
+        asked.append((i, until))
+        return lambda: ready[until]
+
+    wait = Wait("edge", timeout_secs=30)
+    gate = Gate("edge", ready=None)
+    assert (wait.name, wait.ready, wait.timeout_secs) == ("edge", None, 30)
+    timeline, described = timeline_of(
+        [wait, Clip(tone(0.02)), gate], SimScenario.of("x"), waiter=waiter
+    )
+    assert asked == [(0, "edge"), (2, "edge")]
+    assert wait.ready is None and gate.ready is None  # bound copies, not the caller's steps
+    assert described[0] == {"wait": "edge"} and described[2] == {"wait": "edge"}
+    assert not timeline.read(FRAME_SAMPLES, 0.0).any()  # held by the bound edge wait
+    ready["edge"] = True
+    assert timeline.read(FRAME_SAMPLES, 0.02).any()
+    timeline.read(FRAME_SAMPLES, 0.04)
+    assert timeline.done and not timeline.log[0].timed_out
+
+
+def test_an_unknown_named_wait_is_refused():
+    from roark_device.audio.virtual import Wait
+    from roark_device.simulate import SimScenario
+    from roark_device.simulate.runner import timeline_of
+
+    with pytest.raises(ConfigError, match="a wait is one of"):
+        timeline_of([Wait("forever")], SimScenario.of("x"), waiter=lambda i, u: lambda: True)
+
+
+def test_an_unbound_named_wait_holds_until_its_timeout():
+    from roark_device.audio.virtual import Wait
+
+    timeline = Timeline([Wait("edge", timeout_secs=0.04), Clip(tone(0.02))])
+    for i in range(3):
+        timeline.read(FRAME_SAMPLES, i * 0.02)
+    assert timeline.log[0].timed_out
+
+
+async def test_run_simulation_binds_the_bridges_planned_steps(tmp_path):
+    """The bridge's planned steps; offline, the edge wait opens at once."""
+    from roark_device.audio.virtual import Stream, Wait
+    from roark_device.simulate import Expect, SimScenario
+
+    source = QueueSource()
+    source.push(tone(0.2))
+    source.closed = True
+    engine = OpenWakeWordEngine("hey_jarvis", runtime=LoudnessRuntime())
+    outcome = await run_simulation(
+        SimScenario.of("bridge", expect=Expect(wake=True), timeout_secs=20),
+        DeviceConfig(),
+        tmp_path / "out",
+        offline=True,
+        wake_word=engine,
+        echo=lambda _: None,
+        steps=[
+            Wait("edge", timeout_secs=5),
+            Silence(0.3),
+            Clip(load_wav("wake_fixture.wav"), kind="wake", name="wake recording"),
+            Silence(0.15),
+            Stream(source, name="persona"),
+        ],
+    )
+    s = outcome.summary
+    assert outcome.passed, s
+    assert s["timeline"][0]["wait"] == "edge" and "timed_out" not in s["timeline"][0]
+    assert s["timeline"][0]["ended_at"] == 0.0
+    assert s["timeline"][2]["wake"] == "wake recording"

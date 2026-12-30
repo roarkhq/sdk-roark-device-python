@@ -83,14 +83,52 @@ class Silence:
 
 @dataclass
 class Gate:
-    """The microphone stays silent (the noise bed goes on) until ``ready()``, or ``timeout``."""
+    """The microphone stays silent (the noise bed goes on) until ``ready()``, or ``timeout``.
+
+    ``ready=None`` is a named wait (``edge``, ``in_call``, ``agent_done``, ``idle``) for
+    ``run_simulation`` to bind to the device it builds, as ``wait:`` in a scenario file. Left
+    unbound, it holds until its timeout.
+    """
 
     name: str
-    ready: Callable[[], bool]
+    ready: Callable[[], bool] | None = None
     timeout_secs: float = 60.0
 
 
-Step = Clip | Silence | Gate
+class Wait(Gate):
+    """A named wait: ``Wait("edge")`` is ``Gate("edge", ready=None)``, bound by run_simulation."""
+
+    def __init__(self, until: str, timeout_secs: float = 60.0) -> None:
+        super().__init__(until, None, timeout_secs)
+
+
+class StreamSource(Protocol):
+    """Live microphone audio for a ``Stream`` step. ``read`` runs on the virtual-audio thread,
+    so thread safety is the source's job."""
+
+    def read(self, samples: int, now: float) -> Pcm:
+        """Up to ``samples`` of 16 kHz mono int16 (zeros when nothing is queued)."""
+        ...
+
+    @property
+    def done(self) -> bool:
+        """True once the stream has ended: the timeline moves to the next step."""
+        ...
+
+
+@dataclass
+class Stream:
+    """Audio from a live source, played like a clip that lasts until ``source.done``.
+
+    While the source has nothing queued it gives zeros and the step goes on. A short
+    read is padded with zeros, a long one cut to the block.
+    """
+
+    source: StreamSource
+    name: str = "stream"
+
+
+Step = Clip | Silence | Gate | Stream
 
 
 @dataclass
@@ -148,6 +186,8 @@ class Timeline:
             entry = StepLog(self._index, step.kind, step.name, now)
         elif isinstance(step, Silence):
             entry = StepLog(self._index, "silence", f"{step.secs:g}s", now)
+        elif isinstance(step, Stream):
+            entry = StepLog(self._index, "stream", step.name, now)
         else:
             entry = StepLog(self._index, "gate", step.name, now)
         self.log.append(entry)
@@ -170,7 +210,7 @@ class Timeline:
                 if isinstance(step, Gate):
                     if self._gate_started is None:
                         self._gate_started = at
-                    if step.ready():
+                    if step.ready is not None and step.ready():
                         self._advance(at)
                         continue
                     if at - self._gate_started >= step.timeout_secs:
@@ -179,6 +219,21 @@ class Timeline:
                         self._advance(at)
                         continue
                     break  # silent until the next block
+                if isinstance(step, Stream):
+                    if step.source.done:
+                        self._advance(at)
+                        continue
+                    want = samples - filled
+                    got = np.asarray(step.source.read(want, at), dtype=np.int16).reshape(-1)
+                    got = got[:want]
+                    out[filled : filled + got.size] = got
+                    n = self.rate * FRAME_MS // 1000
+                    for end in range(got.size, 0, -n):
+                        if is_audible(got[max(0, end - n) : end]):
+                            entry.last_audible_at = at + end / self.rate
+                            break
+                    filled = samples
+                    break
                 if isinstance(step, Silence):
                     total = round(step.secs * self.rate)
                     take = min(samples - filled, total - self._offset)
@@ -225,6 +280,7 @@ class VirtualAudio(SoundDeviceAudio):
         echo_canceller: EchoCanceller | None = None,
         echo_tail_secs: float = DEFAULT_ECHO_TAIL_SECS,
         clock: Callable[[], float] = time.monotonic,
+        speaker_sink: Callable[[Pcm, int, float], None] | None = None,
     ) -> None:
         super().__init__(
             input_device="virtual",
@@ -236,6 +292,9 @@ class VirtualAudio(SoundDeviceAudio):
         )
         self.mic = mic or Timeline([], rate=input_rate)
         self._clock = clock
+        # Called with every 20 ms output block (silence included), the output rate and the
+        # time since the mic started, on the virtual-audio thread. Its exceptions are logged.
+        self.speaker_sink = speaker_sink
         self._thread: threading.Thread | None = None
         self._halt = threading.Event()
         self._t0: float | None = None
@@ -298,7 +357,14 @@ class VirtualAudio(SoundDeviceAudio):
                 self._on_input(data, in_block, None, None)
                 out = bytearray(out_block * 2)
                 self._on_output(memoryview(out), out_block, None, None)
-                self._captured_out.chunks.append(bytes(out))
+                block = bytes(out)
+                self._captured_out.chunks.append(block)
+                if self.speaker_sink is not None:
+                    try:
+                        pcm_out = np.frombuffer(block, dtype=np.int16)
+                        self.speaker_sink(pcm_out, self.output_rate, now)
+                    except Exception:
+                        logger.exception("speaker_sink failed")
             except Exception:
                 logger.exception("Virtual audio block failed")
             n += 1

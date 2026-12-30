@@ -121,12 +121,35 @@ class Noise:
 @dataclass
 class SimScenario:
     name: str
-    path: Path
+    path: Path | None  # None for a scenario built in code (SimScenario.of)
     timeline: list[ScenarioStep]
     expect: Expect = field(default_factory=Expect)
     wake_word: str | None = None
     noise: Noise | None = None
     timeout_secs: float = DEFAULT_TIMEOUT_SECS
+
+    @classmethod
+    def of(
+        cls,
+        name: str,
+        *,
+        expect: Expect | None = None,
+        timeout_secs: float = DEFAULT_TIMEOUT_SECS,
+        wake_word: str | None = None,
+        noise: Noise | None = None,
+        timeline: list[ScenarioStep] | None = None,
+    ) -> SimScenario:
+        """A scenario built in code, with no file. Pair it with ``run_simulation(steps=...)``
+        to give the microphone's steps directly (``roark_device.audio.virtual`` steps)."""
+        return cls(
+            name=name,
+            path=None,
+            timeline=list(timeline or []),
+            expect=expect or Expect(),
+            wake_word=wake_word,
+            noise=noise,
+            timeout_secs=timeout_secs,
+        )
 
     @property
     def needs_edge(self) -> bool:

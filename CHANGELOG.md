@@ -6,13 +6,26 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
-## [Unreleased]
-
 ### Added
 
 - `python -m roark_device.simulate.fixtures --phrase "Hey Roark"`: the wake clips say that
   phrase instead of "Hey Jarvis", so a model of your own (`--wake-word my_model.onnx`) is
   scored on the same voices, rates and negatives.
+
+### Changed
+
+- Device UI: the resting orb on the idle page stands still instead of drifting, so an idle
+  page (or overlay) draws nothing and costs no CPU.
+
+### Fixed
+
+- Stop on the device's screen, and `RoarkDevice.end_call()`, silence the agent at once. The
+  rest of its sentence, already queued for the speaker, used to play to the end, and on the
+  persistent link more of it could still arrive until the edge confirmed the end.
+- Device UI: a caption longer than three lines shows its last three, the words being said,
+  not its first three.
+- Device UI: the page asked for an animation frame 60 times a second for as long as it was
+  open, also while idle and after the element was removed.
 
 ## [0.6.0] - 2026-12-30
 

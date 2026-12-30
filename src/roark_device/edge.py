@@ -850,6 +850,7 @@ class EdgeConversation:
         self._rejected: dict[str, Any] | None = None
         self._pending_reason: str | None = None  # the device's own end, until the edge confirms
         self._woken = False  # the wake has gone out
+        self._silenced = False  # ended by the device: nothing more reaches the speaker
         self._lost: str | None = None  # the link went down under this conversation
         self._fallback: str | None = None  # ... and the fallback reason it gave then
         self._last_activity = 0.0
@@ -895,7 +896,7 @@ class EdgeConversation:
             self._emit(data)
 
     def on_agent_audio(self, frame: Any) -> None:
-        if self._done.is_set() or not self._acked.is_set():
+        if self._done.is_set() or self._silenced or not self._acked.is_set():
             return
         pcm, rate = frame_to_mono(frame)
         if pcm.size and is_audible(pcm):
@@ -1065,6 +1066,11 @@ class EdgeConversation:
 
     def stop(self, reason: str = EndReason.STOPPED) -> None:
         """End it from the device side (``end``); the edge confirms with conversation_ended."""
+        if reason == EndReason.ENDED_BY_DEVICE:
+            # Somebody pressed stop: drop what is queued, and what still comes until the edge
+            # confirms the end.
+            self._silenced = True
+            self.audio.clear_playback()
         if self._done.is_set():
             return
         if not self._woken:

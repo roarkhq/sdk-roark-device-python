@@ -867,6 +867,34 @@ async def test_end_call_while_the_wake_waits_for_its_ack(edge):
     assert edge.frames_of("end")[0]["reason"] == "user_end"
 
 
+async def test_end_call_silences_the_agent_before_the_edge_confirms(edge):
+    async def script(e: FakeEdge, frame: dict[str, Any]) -> None:
+        if frame["type"] == "wake":  # and "end" is never confirmed: the agent talks on
+            ack(e, frame["wakeId"])
+            assert e.voice is not None
+            e.voice.speak()
+
+    edge.on_frame = script
+    link, task = await connected_link(edge)
+    device = edge_device(link)
+    audio = device._require_audio()
+    await audio.start()
+    talk = asyncio.create_task(device._talk_edge(audio, link))
+    try:
+        await wait_for(lambda: audio.is_playing)
+        audio.play(speech(5.0), 16_000)  # the rest of the sentence, queued
+        assert device.end_call()
+        assert not audio.is_playing
+        played = len(audio.played)
+        await asyncio.sleep(0.5)
+        assert not talk.done()  # still waiting for the edge
+        assert len(audio.played) == played and not audio.is_playing
+        result = await asyncio.wait_for(talk, 5)
+    finally:
+        await stop_link(link, task)
+    assert result.reason == EndReason.ENDED_BY_DEVICE
+
+
 async def test_stop_while_the_context_is_fetched_sends_no_wake(edge):
     link, task = await connected_link(edge)
     fetching = asyncio.Event()

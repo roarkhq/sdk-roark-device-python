@@ -19,6 +19,7 @@ from roark_device import Backoff, ConfigError, DeviceState, RoarkApiError, Roark
 from roark_device.audio import earcon
 from roark_device.audio.memory import MemoryAudio
 from roark_device.call import EndReason
+from roark_device.ui import DeviceUI
 from roark_device.wakeword.push_to_talk import PushToTalk
 
 
@@ -916,3 +917,43 @@ def test_the_session_clock_counts_through_a_suspend(monkeypatch):
     monkeypatch.delattr(time, "CLOCK_BOOTTIME", raising=False)
     monkeypatch.setattr(time, "monotonic", lambda: 7.0)
     assert signaling.session_clock() == 7.0  # where there is no boot clock
+
+
+async def test_the_screens_stop_button_silences_the_agent_mid_sentence(api):
+    device = make_device(api, HoldingConnection)
+    ui = DeviceUI()
+    audio = device._audio = ui.wrap_audio(device._audio)
+    ui.attach(device)
+    ptt = PushToTalk()
+    device._wake_word = ptt
+    runner = asyncio.create_task(device.run())
+    await wait_until(lambda: device.state == DeviceState.IDLE)
+    ptt.press()
+    await wait_until(lambda: device.state == DeviceState.IN_CALL and device.connections)
+    # The agent sends its sentence faster than it plays: ten seconds are queued here.
+    sentence = (np.sin(np.arange(480_000) / 48_000 * 2 * np.pi * 300) * 8000).astype(np.int16)
+    device.connections[0].agent_track.say(sentence)
+    played = audio.played
+    await wait_until(lambda: len(played) > 400)
+    assert audio.is_playing
+
+    device.connections[0].agent_track.say(sentence)  # and more is on its way
+    ui._from_page({"type": "stop"})
+    before = len(played)
+    assert not audio.is_playing
+    await wait_until(lambda: device.state == DeviceState.IDLE)  # not after ten more seconds
+    assert len(played) == before
+    device.stop()
+    await asyncio.wait_for(runner, 5)
+
+
+async def test_end_call_silences_the_last_words_of_a_call_that_is_over(api):
+    device = make_device(api)
+    audio = device._audio
+    audio.play(np.full(80_000, 8000, dtype=np.int16), 16_000)
+    device.state = DeviceState.IDLE
+    assert device.end_call() is False
+    assert audio.is_playing  # between calls it is the app's own sound: left alone
+    device.state = DeviceState.IN_CALL
+    assert device.end_call() is False  # no call left to end
+    assert not audio.is_playing

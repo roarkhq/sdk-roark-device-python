@@ -401,12 +401,17 @@ class Call:
         self._last_activity = 0.0
         self._tasks: list[asyncio.Task[Any]] = []
         self._listener: ToolCallListener | None = None
+        self._silenced = False  # ended by the device: nothing more reaches the speaker
 
     @property
     def connected(self) -> bool:
         return self._connected.is_set()
 
     def stop(self, reason: str = EndReason.STOPPED) -> None:
+        if reason == EndReason.ENDED_BY_DEVICE:
+            # Somebody pressed stop: the rest of the sentence is queued already, drop it.
+            self._silenced = True
+            self.audio.clear_playback()
         self._finish(reason)
 
     def _finish(self, reason: str, detail: str | None = None) -> None:
@@ -588,7 +593,7 @@ class Call:
                     logger.debug("Agent audio stopped: %s", e)
                     self._finish(EndReason.CONNECTION_LOST, "the agent's audio track ended")
                 return
-            if frame is None:
+            if frame is None or self._silenced:
                 continue
             pcm, rate = frame_to_mono(frame)
             if pcm.size and is_audible(pcm):

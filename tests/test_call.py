@@ -939,7 +939,7 @@ def test_trim_preroll_does_not_take_what_is_left_of_the_wake_tone_for_speech():
 
     quiet, left = np.zeros(320, dtype=np.int16), _speaking(500)  # about -39 dBFS
     frames = [quiet] * 10 + [left] * 3 + [quiet] * 47
-    tone_heard = {"pre_wake": 10, "tone_frames": 40, "tone_dbfs": -15.0}
+    tone_heard = {"pre_wake": 10, "tone_end": 50, "tone_dbfs": -15.0}
     assert trim_preroll(frames, **tone_heard) == []
     assert len(trim_preroll([*frames, left], **tone_heard)) == 11  # after the tone it is speech
     assert trim_preroll([*frames[:20], _speaking(), *frames], **tone_heard)  # louder than that

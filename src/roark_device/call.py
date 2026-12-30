@@ -345,21 +345,21 @@ def trim_preroll(
     lead_secs: float = PREROLL_LEAD_SECS,
     *,
     pre_wake: int = 0,
-    tone_frames: int = 0,
+    tone_end: int = 0,
     tone_dbfs: float = -96.0,
 ) -> list[Pcm]:
     """The pre-roll from just before its first speech; nothing if no one spoke.
 
     The first ``pre_wake`` frames are from before the wake word was detected. They hold its
     end, so they do not count as speech, but the lead reaches back into them: the detector
-    is often late enough for the next word to have started there. In the ``tone_frames`` after
-    them, what may be left of a wake tone heard at ``tone_dbfs`` does not count either.
+    is often late enough for the next word to have started there. Before frame ``tone_end``,
+    what may be left of a wake tone heard at ``tone_dbfs`` does not count either.
     """
     residue = tone_dbfs - WAKE_TONE_CUT_DB
 
     def is_speech(i: int) -> bool:
         level = dbfs(frames[i])
-        return level > speech_dbfs and (level > residue or i >= pre_wake + tone_frames)
+        return level > speech_dbfs and (level > residue or i >= tone_end)
 
     first = next((i for i in range(pre_wake, len(frames)) if is_speech(i)), None)
     if first is None:
@@ -385,7 +385,8 @@ class SpeechBuffer:
     ) -> None:
         self.audio = audio
         self.gate = gate or MicGate(audio, half_duplex)
-        self.pre_wake = 0  # how many of the first frames are from before the wake
+        self.pre_wake = 0  # how many of the frames heard first are from before the wake
+        self.dropped = 0  # how many of the frames heard first no longer fit
         self.frames: collections.deque[Pcm] = collections.deque(
             maxlen=max(1, round(max_secs / _FRAME_SECS))
         )
@@ -398,12 +399,17 @@ class SpeechBuffer:
         if not pre_wake:  # else what is queued follows on from ``heard``
             self.audio.drain_input()
         self.pre_wake = pre_wake
-        self.frames.extend(heard)
+        for frame in heard:
+            self._keep(frame)
         self._task = asyncio.create_task(self._read(), name="roark-preroll")
+
+    def _keep(self, frame: Pcm) -> None:
+        self.dropped += len(self.frames) == self.frames.maxlen
+        self.frames.append(frame)
 
     async def _read(self) -> None:
         while True:
-            self.frames.append(self.gate(await self.audio.read()))
+            self._keep(self.gate(await self.audio.read()))
 
     async def take(self) -> list[Pcm]:
         """Stop listening and hand over what was heard."""
@@ -618,11 +624,13 @@ class Call:
         if self.preroll is None:
             self.audio.drain_input()
         else:
+            heard = await self.preroll.take()
+            pre_wake = self.preroll.pre_wake - self.preroll.dropped
             frames = trim_preroll(
-                await self.preroll.take(),
+                heard,
                 self.speech_dbfs,
-                pre_wake=self.preroll.pre_wake,
-                tone_frames=self.gate.tone_frames,
+                pre_wake=max(0, pre_wake),
+                tone_end=pre_wake + self.gate.tone_frames,
                 tone_dbfs=self.gate.tone_dbfs,
             )
             if frames:

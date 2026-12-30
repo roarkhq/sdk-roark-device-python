@@ -191,6 +191,14 @@ async def test_words_after_a_short_pause_are_sent_from_their_start(monkeypatch):
     assert all(strength(f, PERSON) > 3500 for f in frames[first : first + 40])
 
 
+async def test_a_buffer_too_short_for_the_audio_before_the_wake_still_sends_speech(monkeypatch):
+    ahead: list[int] = []
+    preload = Sent.preload
+    monkeypatch.setattr(Sent, "preload", lambda s, f: (ahead.append(len(f)), preload(s, f))[1])
+    await run("normal", monkeypatch, person(5.0), preroll_secs=0.1)
+    assert ahead == [5]  # the newest 0.1 s, all of it from after the wake
+
+
 async def test_the_wake_tone_alone_starts_nothing_on_the_normal_path(monkeypatch):
     # The wake word, then nobody speaks: neither its end nor the tone is sent ahead as speech.
     said = np.concatenate((person(0.5), quiet(5.0)))

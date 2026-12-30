@@ -480,7 +480,8 @@ Steps: `silence: <secs>`; `wake`, `utterance` or `audio` with a WAV path, `{file
 
 `python -m roark_device.simulate.fixtures` says "Hey Jarvis" in 12 macOS voices at two rates,
 plus four other phrases, and scores each on the real engine as the device hears it. `--score
-<dir>` scores your own recordings instead (files named `neg*.wav` are the negatives).
+<dir>` scores your own recordings instead (files named `neg*.wav` are the negatives). For a
+model of your own, `--wake-word my_model.onnx --phrase "Hey Roark"` says your phrase instead.
 
 ### Virtual audio on `run`
 

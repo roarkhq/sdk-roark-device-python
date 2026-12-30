@@ -36,6 +36,7 @@ from roark_device.audio.base import (
     is_audible,
     silence,
 )
+from roark_device.audio.earcon import WAKE_TONE_CUT_DB, WakeToneFilter
 from roark_device.audio.resample import Resampler, frame_to_mono
 from roark_device.events import (
     AgentEvent,
@@ -303,11 +304,64 @@ def matches_stop_phrase(text: str, phrases: Sequence[str]) -> bool:
     return False
 
 
+class MicGate:
+    """What half-duplex sends of the microphone: silence while the speaker plays.
+
+    The wake tone is the exception. People talk on through it ("hey Jarvis, turn on the
+    light"), so for the first ``tone_secs`` of microphone audio the tone is taken out
+    (``WakeToneFilter``) and the rest is kept. That ends early if the agent speaks: its
+    voice is never let through. One gate serves a wake from its tone to the end of its call.
+    """
+
+    def __init__(self, audio: AudioIO, half_duplex: bool, *, tone_secs: float = 0.0) -> None:
+        self.audio = audio
+        self.half_duplex = half_duplex
+        # Counted in frames, not on a clock: audio read late still has the tone in it.
+        self.tone_frames = round(tone_secs / _FRAME_SECS)
+        self.tone_dbfs = -96.0  # the loudest the microphone heard the tone
+        self._tone_left = self.tone_frames
+        self._tone_filter = WakeToneFilter()
+
+    def agent_audio(self, pcm: Pcm) -> None:
+        """The agent's audio, before it is played."""
+        if self._tone_left and is_audible(pcm):
+            self._tone_left = 0
+
+    def __call__(self, frame: Pcm) -> Pcm:
+        if not self.half_duplex:
+            return frame
+        if self._tone_left > 0:
+            self._tone_left -= 1
+            kept = self._tone_filter(frame)
+            removed = np.clip(frame.astype(np.int32) - kept, -32768, 32767)
+            self.tone_dbfs = max(self.tone_dbfs, dbfs(removed.astype(np.int16)))
+            return kept
+        return silence(FRAME_SAMPLES) if self.audio.is_playing else frame
+
+
 def trim_preroll(
-    frames: Sequence[Pcm], speech_dbfs: float = SPEECH_DBFS, lead_secs: float = PREROLL_LEAD_SECS
+    frames: Sequence[Pcm],
+    speech_dbfs: float = SPEECH_DBFS,
+    lead_secs: float = PREROLL_LEAD_SECS,
+    *,
+    pre_wake: int = 0,
+    tone_frames: int = 0,
+    tone_dbfs: float = -96.0,
 ) -> list[Pcm]:
-    """The pre-roll from just before its first speech; nothing if no one spoke."""
-    first = next((i for i, f in enumerate(frames) if dbfs(f) > speech_dbfs), None)
+    """The pre-roll from just before its first speech; nothing if no one spoke.
+
+    The first ``pre_wake`` frames are from before the wake word was detected. They hold its
+    end, so they do not count as speech, but the lead reaches back into them: the detector
+    is often late enough for the next word to have started there. In the ``tone_frames`` after
+    them, what may be left of a wake tone heard at ``tone_dbfs`` does not count either.
+    """
+    residue = tone_dbfs - WAKE_TONE_CUT_DB
+
+    def is_speech(i: int) -> bool:
+        level = dbfs(frames[i])
+        return level > speech_dbfs and (level > residue or i >= pre_wake + tone_frames)
+
+    first = next((i for i in range(pre_wake, len(frames)) if is_speech(i)), None)
     if first is None:
         return []
     return list(frames[max(0, first - round(lead_secs / _FRAME_SECS)) :])
@@ -317,32 +371,39 @@ class SpeechBuffer:
     """Keeps what the microphone hears while a call connects, for the call to send first.
 
     ``start()`` when the call starts connecting; the call takes the frames once its
-    audio is up (``take()``). With ``half_duplex``, what it hears while the speaker
-    plays (the wake tone) is kept as silence, as in the call.
+    audio is up (``take()``). ``gate`` is the call's ``MicGate``, so half-duplex keeps the
+    same of it as the call does.
     """
 
     def __init__(
-        self, audio: AudioIO, max_secs: float = PREROLL_MAX_SECS, *, half_duplex: bool = False
+        self,
+        audio: AudioIO,
+        max_secs: float = PREROLL_MAX_SECS,
+        *,
+        half_duplex: bool = False,
+        gate: MicGate | None = None,
     ) -> None:
         self.audio = audio
-        self.half_duplex = half_duplex
+        self.gate = gate or MicGate(audio, half_duplex)
+        self.pre_wake = 0  # how many of the first frames are from before the wake
         self.frames: collections.deque[Pcm] = collections.deque(
             maxlen=max(1, round(max_secs / _FRAME_SECS))
         )
         self._task: asyncio.Task[None] | None = None
 
-    def start(self, heard: Sequence[Pcm] = ()) -> None:
+    def start(self, heard: Sequence[Pcm] = (), *, pre_wake: int = 0) -> None:
         """Start listening; ``heard`` is audio already taken from the microphone for this call
-        (persistent mode's fallback: what went to the edge before it declined the wake)."""
-        self.audio.drain_input()
+        (from before the wake, and in persistent mode's fallback what went to the edge before
+        it declined the wake). Its first ``pre_wake`` frames are from before the wake."""
+        if not pre_wake:  # else what is queued follows on from ``heard``
+            self.audio.drain_input()
+        self.pre_wake = pre_wake
         self.frames.extend(heard)
         self._task = asyncio.create_task(self._read(), name="roark-preroll")
 
     async def _read(self) -> None:
-        quiet = silence(FRAME_SAMPLES)
         while True:
-            frame = await self.audio.read()
-            self.frames.append(quiet if self.half_duplex and self.audio.is_playing else frame)
+            self.frames.append(self.gate(await self.audio.read()))
 
     async def take(self) -> list[Pcm]:
         """Stop listening and hand over what was heard."""
@@ -379,13 +440,14 @@ class Call:
         speech_dbfs: float = SPEECH_DBFS,
         mic_track_factory: Callable[[], Any] | None = None,
         preroll: SpeechBuffer | None = None,
+        gate: MicGate | None = None,
     ) -> None:
         self.session = session
         self.preroll = preroll
         self.audio = audio
         self.tools = tools if tools is not None else ToolRegistry()
         self.on_event = on_event
-        self.half_duplex = half_duplex
+        self.gate = gate or MicGate(audio, half_duplex)
         self.silence_timeout_secs = silence_timeout_secs
         self.max_call_secs = max_call_secs
         self.stop_phrases = list(stop_phrases)
@@ -556,20 +618,21 @@ class Call:
         if self.preroll is None:
             self.audio.drain_input()
         else:
-            frames = trim_preroll(await self.preroll.take(), self.speech_dbfs)
+            frames = trim_preroll(
+                await self.preroll.take(),
+                self.speech_dbfs,
+                pre_wake=self.preroll.pre_wake,
+                tone_frames=self.gate.tone_frames,
+                tone_dbfs=self.gate.tone_dbfs,
+            )
             if frames:
                 logger.info(
                     "Sending %.1f s heard while the call connected", len(frames) * _FRAME_SECS
                 )
                 self._touch()
                 mic.preload(frames)
-        quiet = silence(FRAME_SAMPLES)
         while True:
-            frame = await self.audio.read()
-            if self.half_duplex and self.audio.is_playing:
-                # Whatever the microphone hears now is mostly the agent itself.
-                mic.push(quiet)
-                continue
+            frame = self.gate(await self.audio.read())
             if dbfs(frame) > self.speech_dbfs:
                 self._touch()
             mic.push(frame)
@@ -593,6 +656,7 @@ class Call:
             pcm, rate = frame_to_mono(frame)
             if pcm.size and is_audible(pcm):
                 self._touch()
+            self.gate.agent_audio(pcm)
             self.audio.play(pcm, rate)
 
     # --- watchdogs ------------------------------------------------------------------------------

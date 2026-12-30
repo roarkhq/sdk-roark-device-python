@@ -32,6 +32,7 @@ from typing import Any, TypeVar
 
 from roark_device.audio import earcon
 from roark_device.audio.base import AudioIO
+from roark_device.audio.sounddevice_io import DEFAULT_ECHO_TAIL_SECS
 from roark_device.builtin_tools import builtin_tools
 from roark_device.call import (
     PREROLL_MAX_SECS,
@@ -39,6 +40,7 @@ from roark_device.call import (
     CallResult,
     EndReason,
     EventCallback,
+    MicGate,
     SpeechBuffer,
 )
 from roark_device.config import DEFAULT_STOP_PHRASES, DeviceConfig
@@ -86,6 +88,9 @@ F = TypeVar("F", bound=Callable[..., Any])
 
 # RoarkDevice(context=...): the text, or a function giving it at each call.
 ContextSource = str | Callable[[], str | Awaitable[str | None] | None]
+# The microphone may still hear the wake tone for its length, the speaker's echo tail and this
+# much more (the sound card's buffers): so long is the tone taken out of what it hears.
+WAKE_TONE_SLACK_SECS = 0.2
 # How long the context function may take before the call goes ahead without it.
 CONTEXT_TIMEOUT_SECS = 3.0
 # A session opened ahead of the wake (warm_session). Its session token lasts an hour from the
@@ -236,10 +241,12 @@ class RoarkDevice:
         self._edge: EdgeLink | None = None
         self._edge_task: asyncio.Task[None] | None = None
         self._edge_call: EdgeConversation | None = None
-        # The detector's last PRE_WAKE_SECS, sent with an edge wake.
+        # The detector's last PRE_WAKE_SECS, sent ahead of what is said after the wake.
         self._pre_wake: collections.deque[Any] = collections.deque(
             maxlen=round(PRE_WAKE_SECS / 0.02)
         )
+        # The microphone's gate for the wake being handled: half-duplex, and the wake tone.
+        self._gate: MicGate | None = None
         # Why the last call did not use the edge (None: it did, or persistent mode is off). Set
         # before on_state(CONNECTING) is called for the fallback call, so on_state can report it.
         self.fallback_reason: str | None = None
@@ -613,15 +620,19 @@ class RoarkDevice:
                 await self._set_state(DeviceState.STOPPED)
                 with contextlib.suppress(Exception):
                     await audio.stop()
-        return await self._talk(audio)
+        # Full duplex sends from the wake on, without the frames before it.
+        return await self._talk(audio, heard=list(self._pre_wake) if self.half_duplex else ())
 
     async def _talk(self, audio: AudioIO, heard: Sequence[Any] = ()) -> CallResult:
         self._end_requested = False
         await self._set_state(DeviceState.CONNECTING)
+        gate = self._gate or MicGate(audio, self.half_duplex)
         preroll = None
         if self.preroll_secs > 0:
-            preroll = SpeechBuffer(audio, self.preroll_secs, half_duplex=self.half_duplex)
-            preroll.start(heard)
+            preroll = SpeechBuffer(audio, self.preroll_secs, gate=gate)
+            # ``heard`` starts with the frames from before the wake.
+            pre_wake = len(self._pre_wake) if self.half_duplex and heard else 0
+            preroll.start(heard, pre_wake=pre_wake)
         try:
             session = await self.connect_with_retry()
         except BaseException:
@@ -640,6 +651,7 @@ class RoarkDevice:
                 max_call_secs=self.max_call_secs,
                 stop_phrases=self.stop_phrases,
                 preroll=preroll,
+                gate=gate,
             )
             if self._stopping.is_set():
                 self._call.stop()
@@ -761,6 +773,7 @@ class RoarkDevice:
             on_event=self.on_event,
             on_acked=acked,
             half_duplex=self.half_duplex,
+            gate=self._gate,
             silence_timeout_secs=self.silence_timeout_secs,
             max_call_secs=self.max_call_secs,
             stop_phrases=self.stop_phrases,
@@ -877,7 +890,7 @@ class RoarkDevice:
                     logger.info("Wake word (%s)", engine.name)
                 else:
                     logger.info("Triggered")
-                self._earcon(audio, earcon.wake)
+                self._wake_tone(audio)
                 try:
                     result = await self._talk_any(audio)
                 except (RoarkApiError, SessionJoinError) as e:
@@ -899,6 +912,7 @@ class RoarkDevice:
             return None
         finally:
             self._running = False
+            self._gate = None
             await self._stop_edge()
             await self._drop_warm()
             await self._set_state(DeviceState.STOPPED)
@@ -947,6 +961,15 @@ class RoarkDevice:
 
             self._audio = SoundDeviceAudio()
         return self._audio
+
+    def _wake_tone(self, audio: AudioIO) -> None:
+        """Play the wake tone, with the gate that lets the person talk on through it."""
+        secs = 0.0
+        if self.earcons:
+            tail = getattr(audio, "echo_tail_secs", DEFAULT_ECHO_TAIL_SECS)
+            secs = earcon.wake().size / earcon.EARCON_RATE + tail + WAKE_TONE_SLACK_SECS
+        self._gate = MicGate(audio, self.half_duplex, tone_secs=secs)
+        self._earcon(audio, earcon.wake)
 
     def _earcon(self, audio: AudioIO, make: Callable[[], Any]) -> None:
         if self.earcons:

@@ -827,11 +827,11 @@ async def test_silence_before_the_agent_is_live_does_not_end_the_call(edge):
     assert result.reason == EndReason.AGENT_ENDED
 
 
-async def test_half_duplex_keeps_the_wake_tone_as_silence_for_the_fallback(edge):
+async def test_half_duplex_keeps_what_plays_as_silence_for_the_fallback(edge):
     link, task = await connected_link(edge)
     audio = MemoryAudio(speech(3.0), realtime=True)
     await audio.start()
-    audio.play(speech(1.0), 16_000)  # the wake tone, heard back by the mic
+    audio.play(speech(1.0), 16_000)  # heard back by the mic
     try:
         with pytest.raises(EdgeFallbackError) as caught:
             await asyncio.wait_for(conversation(link, audio, half_duplex=True).run(), 5)

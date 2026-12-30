@@ -116,3 +116,28 @@ def test_sounddevice_audio_counts_only_audible_playback():
     audio.play(loud, 16_000)
     audio.clear_playback()
     assert not audio.is_playing
+
+
+def _through(filter_: earcon.WakeToneFilter, pcm: np.ndarray) -> np.ndarray:
+    return np.concatenate([filter_(pcm[i : i + 320]) for i in range(0, pcm.size - 319, 320)])
+
+
+@pytest.mark.parametrize("delay", [0, 70, 160, 250])  # where in a frame the tone starts
+@pytest.mark.parametrize("drive", [0.0, 3.0])  # a clean speaker, and one that distorts
+def test_the_wake_tone_filter_takes_out_at_least_what_it_promises(delay, drive):
+    heard = earcon.wake().astype(np.float64)
+    if drive:
+        x = heard / 32768 * drive
+        heard = np.tanh(x + 0.1 * x**2) / drive * 32768
+    pcm = np.concatenate((np.zeros(320 + delay), heard, np.zeros(3200))).astype(np.int16)
+    left = _through(earcon.WakeToneFilter(), pcm)
+    removed = pcm[: left.size] - left
+    loudest = [max(dbfs(x[i : i + 320]) for i in range(0, x.size, 320)) for x in (removed, left)]
+    assert loudest[0] - loudest[1] >= earcon.WAKE_TONE_CUT_DB
+
+
+@pytest.mark.parametrize("freq", [150, 300, 450, 2400, 3500, 6000])
+def test_the_wake_tone_filter_leaves_the_rest_of_the_voice(freq):
+    pcm = (np.sin(2 * np.pi * freq * np.arange(16_000) / 16_000) * 8000).astype(np.int16)
+    left = _through(earcon.WakeToneFilter(), pcm)
+    assert dbfs(left[3200:]) == pytest.approx(dbfs(pcm), abs=3.0)

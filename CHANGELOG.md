@@ -6,7 +6,15 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
-## [Unreleased]
+### Fixed
+
+- The first words after the wake word reach the agent. In half-duplex the microphone was
+  muted while the wake tone played and for 350 ms after it, so "hey Jarvis, turn on the
+  light" in one breath arrived without "turn on the". Now the tone's notes are filtered out
+  of the microphone and the rest is kept, until the agent speaks: its voice is still muted.
+  This holds for calls that mint and join and for persistent mode.
+- Half-duplex calls that mint and join also send the 200 ms from before the wake word was
+  detected when speech follows it, as persistent mode does.
 
 ### Added
 

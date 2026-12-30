@@ -814,11 +814,11 @@ class RoarkDevice:
         """End the call in progress, or the one starting, and keep ``run`` going.
 
         The run loop goes back to listening for the wake word, as after any other
-        call, but plays no end tone. The call ends as ``EndReason.ENDED_BY_DEVICE``,
-        so ``on_call_ended`` can tell it from ``stop()``. A call that is still
-        starting (minting, joining, retrying) ends as soon as it is up. For a stop
-        button, or a device that ends calls on its own clock. Returns whether there
-        was a call to end.
+        call, but plays no end tone, and what the agent was saying stops at once. The
+        call ends as ``EndReason.ENDED_BY_DEVICE``, so ``on_call_ended`` can tell it
+        from ``stop()``. A call that is still starting (minting, joining, retrying)
+        ends as soon as it is up. For a stop button, or a device that ends calls on
+        its own clock. Returns whether there was a call to end.
 
         Call it from the event loop's thread. From another thread, use
         ``loop.call_soon_threadsafe(device.end_call)``.
@@ -832,6 +832,8 @@ class RoarkDevice:
         if self.state == DeviceState.CONNECTING:
             self._end_requested = True
             return True
+        if self.state == DeviceState.IN_CALL and self._audio is not None:
+            self._audio.clear_playback()  # the call is over, its last words still playing
         return False
 
     def trigger(self) -> bool:

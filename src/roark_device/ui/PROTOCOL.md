@@ -14,7 +14,9 @@ that would break a client following these rules bumps `protocol`.
   (`http://localhost:<port>`, `http://127.0.0.1:<port>`, `http://[::1]:<port>`, and
   `http://<host>:<port>` when `host` is set) and any in `origins` (`ui_origins`). Others get
   403. Browsers apply no CORS to websockets, so this is what keeps other pages from starting
-  calls. Clients that send no `Origin` header (not a browser) are let in.
+  calls. Clients that send no `Origin` header (not a browser) are let in: a
+  browser always sends one, and a program could send any it likes, so against programs
+  only a `token` helps.
 - With a `token` (`ui_token`), the page (`/`) and the stream need `?token=<token>`. Set one
   whenever `host` is not a loopback address. With a valid token, a page whose origin is the
   `Host` it asked for (the device's own page opened as `http://<device>:8787/?token=...`) is
@@ -47,4 +49,4 @@ Icons: `power`, `light`, `light_off`, `thermo`, `eye`, `clock`, `timer`, `list`,
 | type | effect |
 |---|---|
 | `tap` | Start a call, as the wake word would (`RoarkDevice.trigger()`). Only while idle. |
-| `stop` | End the call (`RoarkDevice.end_call()`). |
+| `stop` | End the call (`RoarkDevice.end_call()`). The agent falls silent at once. |

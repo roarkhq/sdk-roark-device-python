@@ -185,8 +185,9 @@
   .caption.show { opacity: 1; transform: none; }
   .caption .who { display: block; font-size: 12px; font-weight: 600; letter-spacing: .08em; text-transform: uppercase; opacity: .55; margin-bottom: 4px; }
   .caption.user .txt { color: rgba(255,255,255,.82); }
-  .caption .txt { text-shadow: 0 1px 12px rgba(0,0,0,.35);
-    display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+  /* Three lines at most. Longer text overflows at the top, so the newest words stay in view. */
+  .caption .txt { text-shadow: 0 1px 12px rgba(0,0,0,.35); max-height: calc(3 * 1.32em); overflow: hidden;
+    display: flex; flex-direction: column; justify-content: flex-end; }
 
   /* ---------- action chips ---------- */
   .actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; }
@@ -244,7 +245,6 @@
   /* ---------- page mode: a resting orb and a hint while idle ---------- */
   :host([mode="page"]) .orbwrap { opacity: .55; transform: scale(.82); pointer-events: auto; cursor: pointer; }
   :host([mode="page"]) #root.on .orbwrap { opacity: 1; transform: none; }
-  :host([mode="page"]) #root:not(.on) .blob { animation-play-state: running; animation-duration: 14s; }
   .hint-idle { font-size: 17px; opacity: 0; transition: opacity .4s ease; text-align: center; }
   :host([mode="page"]) #root:not(.on) .hint-idle { opacity: .6; }
   #root.on .hint-idle { display: none; }
@@ -299,12 +299,12 @@
       });
       this.connect();
       this._raf = (t) => this.frame(t);
-      requestAnimationFrame(this._raf);
       this._tick = setInterval(() => this.renderTimers(), 1000);
     }
     disconnectedCallback() {
       this._closed = true;
       clearInterval(this._tick); clearTimeout(this._rt);
+      cancelAnimationFrame(this._frame); this._frame = 0;
       if (this.ws) this.ws.close();
     }
 
@@ -374,6 +374,7 @@
       r.dataset.state = known ? s : "listening";
       const on = s !== "idle";
       r.classList.toggle("on", on);
+      this.animate();
       if (s === "wake") {
         r.classList.remove("waking"); void r.offsetWidth; r.classList.add("waking");
         this.clearCaption();
@@ -385,15 +386,20 @@
       }
     }
 
+    // Frames are asked for only while there is something to move: a call, and the moment after
+    // it in which the level falls back to rest. An idle page draws nothing.
+    animate() { if (!this._frame && !this._closed) this._frame = requestAnimationFrame(this._raf); }
     frame(t) {
-      requestAnimationFrame(this._raf);
+      this._frame = 0;
+      if (this.state !== "idle" || this.smooth > 0) this.animate();
       if (t - (this._lastT || 0) < 32) return; // ~30 fps is plenty for level-following
       this._lastT = t;
       const lv = this.state === "speaking" ? this.level.speaker || 0 : this.state === "idle" ? 0 : this.level.mic || 0;
       const target = this.state === "thinking" ? 0.35 : this.state === "wake" ? 0.9 : lv;
       this.smooth += (target - this.smooth) * (target > this.smooth ? 0.35 : 0.12);
+      if (this.state === "idle" && this.smooth < 0.01) this.smooth = 0; // at rest: the last frame
       const a = this.smooth;
-      if (Math.abs(a - (this._applied ?? -1)) > 0.015) {
+      if (a !== this._applied && (a === 0 || Math.abs(a - (this._applied ?? -1)) > 0.015)) {
         this._applied = a;
         const op = (0.35 + 0.65 * Math.min(1, a * 1.4)).toFixed(2);
         for (const g of this.$.glow) g.style.opacity = op;

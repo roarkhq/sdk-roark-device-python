@@ -36,7 +36,8 @@ from roark_device.audio.virtual import (
 )
 from roark_device.call import CallResult, EndReason
 from roark_device.config import DeviceConfig
-from roark_device.simulate.scenario import ClipStep, SilenceStep, SimScenario, WaitStep
+from roark_device.errors import ConfigError
+from roark_device.simulate.scenario import WAITS, ClipStep, SilenceStep, SimScenario, WaitStep
 
 if TYPE_CHECKING:
     from roark_device.client import RoarkDevice
@@ -125,16 +126,11 @@ class RecordingEngine:
         self.engine.reset()
 
 
-def build_timeline(
-    scenario: SimScenario,
-    recorder: Recorder,
-    *,
-    cache: Path,
-    offline: bool,
-    edge_ready: Callable[[], bool],
-) -> tuple[Timeline, list[dict[str, Any]]]:
-    steps: list[Step] = []
-    described: list[dict[str, Any]] = []
+Waiter = Callable[[int, str], Callable[[], bool]]
+
+
+def waiters(recorder: Recorder, *, offline: bool, edge_ready: Callable[[], bool]) -> Waiter:
+    """The predicate for each named wait (``edge``, ``in_call``, ``agent_done``, ``idle``)."""
     gate_open: dict[int, float] = {}
 
     def waiter(i: int, until: str) -> Callable[[], bool]:
@@ -151,6 +147,21 @@ def build_timeline(
 
         return ready
 
+    return waiter
+
+
+def _noise(scenario: SimScenario) -> tuple[Any, float]:
+    if scenario.noise is None:
+        return None, 0.0
+    return read_wav(scenario.noise.path, SAMPLE_RATE), scenario.noise.gain_db
+
+
+def build_timeline(
+    scenario: SimScenario, *, cache: Path, waiter: Waiter
+) -> tuple[Timeline, list[dict[str, Any]]]:
+    """The timeline of a scenario's own steps (from its file)."""
+    steps: list[Step] = []
+    described: list[dict[str, Any]] = []
     for i, step in enumerate(scenario.timeline):
         if isinstance(step, SilenceStep):
             steps.append(Silence(step.secs))
@@ -166,30 +177,39 @@ def build_timeline(
             described.append(
                 {step.kind: step.label, "file": str(path), "secs": round(pcm.size / SAMPLE_RATE, 2)}
             )
-    noise = noise_gain = None
-    if scenario.noise is not None:
-        noise = read_wav(scenario.noise.path, SAMPLE_RATE)
-        noise_gain = scenario.noise.gain_db
-    return Timeline(steps, noise=noise, noise_gain_db=noise_gain or 0.0), described
+    noise, gain = _noise(scenario)
+    return Timeline(steps, noise=noise, noise_gain_db=gain), described
 
 
-def timeline_of(steps: list[Step], scenario: SimScenario) -> tuple[Timeline, list[dict[str, Any]]]:
-    """A timeline from steps given in code, with the scenario's noise bed."""
+def timeline_of(
+    steps: list[Step], scenario: SimScenario, *, waiter: Waiter | None = None
+) -> tuple[Timeline, list[dict[str, Any]]]:
+    """A timeline from steps given in code, with the scenario's noise bed.
+
+    A ``Gate`` with ``ready=None`` (``Wait("edge")``) is bound by ``waiter`` to the same
+    predicate as ``wait:`` in a scenario file; the caller's step objects are not changed.
+    """
+    bound: list[Step] = []
     described: list[dict[str, Any]] = []
-    for step in steps:
-        if isinstance(step, Silence):
-            described.append({"silence": step.secs})
-        elif isinstance(step, Gate):
+    for i, step in enumerate(steps):
+        if isinstance(step, Gate):
+            if step.ready is None:
+                if step.name not in WAITS:
+                    raise ConfigError(
+                        f"steps[{i}]: a wait is one of {', '.join(WAITS)}, not {step.name!r}"
+                    )
+                if waiter is not None:
+                    step = Gate(step.name, waiter(i, step.name), step.timeout_secs)
             described.append({"wait": step.name})
+        elif isinstance(step, Silence):
+            described.append({"silence": step.secs})
         elif isinstance(step, Stream):
             described.append({"stream": step.name})
         else:
             described.append({step.kind: step.name, "secs": round(step.pcm.size / SAMPLE_RATE, 2)})
-    noise = None
-    if scenario.noise is not None:
-        noise = read_wav(scenario.noise.path, SAMPLE_RATE)
-    gain = scenario.noise.gain_db if scenario.noise is not None else 0.0
-    return Timeline(list(steps), noise=noise, noise_gain_db=gain), described
+        bound.append(step)
+    noise, gain = _noise(scenario)
+    return Timeline(bound, noise=noise, noise_gain_db=gain), described
 
 
 def _call_over(recorder: Recorder) -> bool:
@@ -237,8 +257,9 @@ async def run_simulation(
 
     ``wake_word`` replaces the configured engine (tests); by default it is the real one.
     ``steps`` (``roark_device.audio.virtual`` steps: ``Clip``, ``Silence``, ``Gate``,
-    ``Stream``) replace ``scenario.timeline``; the scenario then gives only its name,
-    expectations, timeout, wake word and noise bed. ``speaker_sink`` is
+    ``Wait``, ``Stream``) replace ``scenario.timeline``, with each named wait (``Wait("edge")``,
+    or a ``Gate`` with ``ready=None``) bound as ``wait:`` in a file. The scenario then gives
+    only its name, expectations, timeout, wake word and noise bed. ``speaker_sink`` is
     ``VirtualAudio(speaker_sink=...)``: every 20 ms speaker block, live.
     """
     from roark_device.cli import build_wake_word, check_wake_word
@@ -267,12 +288,11 @@ async def run_simulation(
             recorder.edge_connected_at = recorder.now()
         return ready
 
+    waiter = waiters(recorder, offline=offline, edge_ready=edge_ready)
     if steps is not None:
-        timeline, described = timeline_of(steps, scenario)
+        timeline, described = timeline_of(steps, scenario, waiter=waiter)
     else:
-        timeline, described = build_timeline(
-            scenario, recorder, cache=cache, offline=offline, edge_ready=edge_ready
-        )
+        timeline, described = build_timeline(scenario, cache=cache, waiter=waiter)
     audio.mic = timeline
 
     def on_state(state: DeviceState) -> None:

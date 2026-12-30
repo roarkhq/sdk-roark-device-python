@@ -18,7 +18,9 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
     started. It runs on the virtual-audio thread, and its exceptions are logged and
     swallowed.
   - `run_simulation(..., steps=[...], speaker_sink=...)`. `steps` replace the scenario's
-    timeline. `SimScenario.of(name, expect=..., timeout_secs=..., wake_word=...)` builds a
+    timeline. A named wait among them (`Wait("edge")`, or `Gate("edge", ready=None)`; one of
+    `edge`, `in_call`, `agent_done`, `idle`) is bound to the same predicate as `wait:` in a
+    scenario file. `SimScenario.of(name, expect=..., timeout_secs=..., wake_word=...)` builds a
     scenario with no file. `run_simulation`, `RunOutcome` and `Expect` are exported from
     `roark_device.simulate`.
 

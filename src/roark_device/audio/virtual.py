@@ -83,11 +83,23 @@ class Silence:
 
 @dataclass
 class Gate:
-    """The microphone stays silent (the noise bed goes on) until ``ready()``, or ``timeout``."""
+    """The microphone stays silent (the noise bed goes on) until ``ready()``, or ``timeout``.
+
+    ``ready=None`` is a named wait (``edge``, ``in_call``, ``agent_done``, ``idle``) for
+    ``run_simulation`` to bind to the device it builds, as ``wait:`` in a scenario file. Left
+    unbound, it holds until its timeout.
+    """
 
     name: str
-    ready: Callable[[], bool]
+    ready: Callable[[], bool] | None = None
     timeout_secs: float = 60.0
+
+
+class Wait(Gate):
+    """A named wait: ``Wait("edge")`` is ``Gate("edge", ready=None)``, bound by run_simulation."""
+
+    def __init__(self, until: str, timeout_secs: float = 60.0) -> None:
+        super().__init__(until, None, timeout_secs)
 
 
 class StreamSource(Protocol):
@@ -198,7 +210,7 @@ class Timeline:
                 if isinstance(step, Gate):
                     if self._gate_started is None:
                         self._gate_started = at
-                    if step.ready():
+                    if step.ready is not None and step.ready():
                         self._advance(at)
                         continue
                     if at - self._gate_started >= step.timeout_secs:

@@ -411,3 +411,80 @@ async def test_run_simulation_with_steps_replaces_the_timeline(tmp_path):
     assert s["timeline"][1]["stream"] == "persona"
     assert s["timings_secs"]["wake_detected"] > 0.3
     assert sunk and sunk[0] == 0.0
+
+
+def test_named_waits_in_steps_are_bound_and_the_callers_steps_left_alone():
+    from roark_device.audio.virtual import Wait
+    from roark_device.simulate import SimScenario
+    from roark_device.simulate.runner import timeline_of
+
+    asked: list[tuple[int, str]] = []
+    ready = {"edge": False}
+
+    def waiter(i: int, until: str):
+        asked.append((i, until))
+        return lambda: ready[until]
+
+    wait = Wait("edge", timeout_secs=30)
+    gate = Gate("edge", ready=None)
+    assert (wait.name, wait.ready, wait.timeout_secs) == ("edge", None, 30)
+    timeline, described = timeline_of(
+        [wait, Clip(tone(0.02)), gate], SimScenario.of("x"), waiter=waiter
+    )
+    assert asked == [(0, "edge"), (2, "edge")]
+    assert wait.ready is None and gate.ready is None  # bound copies, not the caller's steps
+    assert described[0] == {"wait": "edge"} and described[2] == {"wait": "edge"}
+    assert not timeline.read(FRAME_SAMPLES, 0.0).any()  # held by the bound edge wait
+    ready["edge"] = True
+    assert timeline.read(FRAME_SAMPLES, 0.02).any()
+    timeline.read(FRAME_SAMPLES, 0.04)
+    assert timeline.done and not timeline.log[0].timed_out
+
+
+def test_an_unknown_named_wait_is_refused():
+    from roark_device.audio.virtual import Wait
+    from roark_device.simulate import SimScenario
+    from roark_device.simulate.runner import timeline_of
+
+    with pytest.raises(ConfigError, match="a wait is one of"):
+        timeline_of([Wait("forever")], SimScenario.of("x"), waiter=lambda i, u: lambda: True)
+
+
+def test_an_unbound_named_wait_holds_until_its_timeout():
+    from roark_device.audio.virtual import Wait
+
+    timeline = Timeline([Wait("edge", timeout_secs=0.04), Clip(tone(0.02))])
+    for i in range(3):
+        timeline.read(FRAME_SAMPLES, i * 0.02)
+    assert timeline.log[0].timed_out
+
+
+async def test_run_simulation_binds_the_bridges_planned_steps(tmp_path):
+    """The bridge's planned steps; offline, the edge wait opens at once."""
+    from roark_device.audio.virtual import Stream, Wait
+    from roark_device.simulate import Expect, SimScenario
+
+    source = QueueSource()
+    source.push(tone(0.2))
+    source.closed = True
+    engine = OpenWakeWordEngine("hey_jarvis", runtime=LoudnessRuntime())
+    outcome = await run_simulation(
+        SimScenario.of("bridge", expect=Expect(wake=True), timeout_secs=20),
+        DeviceConfig(),
+        tmp_path / "out",
+        offline=True,
+        wake_word=engine,
+        echo=lambda _: None,
+        steps=[
+            Wait("edge", timeout_secs=5),
+            Silence(0.3),
+            Clip(load_wav("wake_fixture.wav"), kind="wake", name="wake recording"),
+            Silence(0.15),
+            Stream(source, name="persona"),
+        ],
+    )
+    s = outcome.summary
+    assert outcome.passed, s
+    assert s["timeline"][0]["wait"] == "edge" and "timed_out" not in s["timeline"][0]
+    assert s["timeline"][0]["ended_at"] == 0.0
+    assert s["timeline"][2]["wake"] == "wake recording"

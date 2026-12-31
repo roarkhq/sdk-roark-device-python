@@ -47,6 +47,7 @@ from roark_device.call import (
     CallResult,
     EndReason,
     EventCallback,
+    MicGate,
     _mic_track_class,
     matches_stop_phrase,
 )
@@ -71,7 +72,8 @@ CHANNEL_OPEN_SECS = 15.0
 # 0.7-0.9 s against an edge that itself may wait on customer-api; a false timeout costs a cold
 # fallback (~4 s), a true one only this wait. RoarkDevice(edge_wake_ack_secs=...).
 WAKE_ACK_SECS = 3.0
-# The detector's last this-much goes out with the wake (the edge trims leading silence).
+# The detector's last this-much goes out with the wake (the edge trims leading silence), and
+# before what is said while a call connects the usual way: it fires a little late.
 PRE_WAKE_SECS = 0.2
 # A wake frame that cannot be sent (the channel is closing) is tried once more after this.
 WAKE_RETRY_SECS = 0.3
@@ -816,6 +818,7 @@ class EdgeConversation:
         on_event: EventCallback | None,
         on_acked: Callable[[EdgeSession], Awaitable[None]] | None = None,
         half_duplex: bool,
+        gate: MicGate | None = None,
         silence_timeout_secs: float,
         max_call_secs: float,
         stop_phrases: Sequence[str],
@@ -829,7 +832,7 @@ class EdgeConversation:
         self.tools = tools
         self.on_event = on_event
         self.on_acked = on_acked
-        self.half_duplex = half_duplex
+        self.gate = gate or MicGate(audio, half_duplex)
         self.silence_timeout_secs = silence_timeout_secs
         self.max_call_secs = max_call_secs
         self.stop_phrases = list(stop_phrases)
@@ -902,6 +905,7 @@ class EdgeConversation:
             if self.t_first_audio is None:
                 self.t_first_audio = self._clock()
             self._touch()
+        self.gate.agent_audio(pcm)
         self.audio.play(pcm, rate)
 
     def on_link_lost(self, why: str) -> None:
@@ -1130,15 +1134,8 @@ class EdgeConversation:
         return heard
 
     async def _send_microphone(self, mic: Any) -> None:
-        quiet = None
         while True:
-            frame = await self.audio.read()
-            if self.half_duplex and self.audio.is_playing:
-                if quiet is None:
-                    quiet = frame * 0
-                self._keep(quiet)  # as SpeechBuffer does: the wake tone's bleed is not speech
-                mic.push(quiet)
-                continue
+            frame = self.gate(await self.audio.read())
             self._keep(frame)
             if dbfs(frame) > self.speech_dbfs:
                 self._touch()

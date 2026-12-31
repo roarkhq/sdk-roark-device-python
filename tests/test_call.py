@@ -799,7 +799,7 @@ async def test_the_speech_buffer_keeps_the_newest_max_secs():
     assert values == list(range(values[0], values[0] + 50)) and values[0] > 20
 
 
-async def test_with_half_duplex_the_wake_tone_is_kept_as_silence():
+async def test_with_half_duplex_what_the_speaker_plays_is_kept_as_silence():
     from roark_device.call import SpeechBuffer
 
     audio = _ScriptedAudio()
@@ -866,3 +866,80 @@ async def test_a_catch_up_raises_the_bound_and_trims_to_the_usual_cap_when_it_en
     # It ended and trimmed to the usual cap at once.
     assert len(track._queue) <= MIC_BUFFER_FRAMES + min(track._behind(), MIC_BUFFER_FRAMES)
     track.stop()
+
+
+# --- the microphone's gate --------------------------------------------------------------------
+
+
+def _speaking(mic_level: int = 5000) -> np.ndarray:
+    return (np.sin(2 * np.pi * 300 * np.arange(320) / 16_000) * mic_level).astype(np.int16)
+
+
+def test_the_gate_keeps_the_person_during_the_wake_tone_then_mutes_what_plays():
+    from roark_device.call import MicGate
+
+    audio = _ScriptedAudio()
+    audio.is_playing = True
+    gate = MicGate(audio, True, tone_secs=0.1)
+    out = [gate(_speaking()) for _ in range(10)]
+    assert all(np.abs(f).max() > 3000 for f in out[:5]) and not any(f.any() for f in out[5:])
+    audio.is_playing = False
+    assert np.array_equal(gate(_speaking()), _speaking())
+
+
+def test_the_agents_voice_closes_the_gate_at_once_even_during_the_wake_tone():
+    from roark_device.call import MicGate
+
+    audio = _ScriptedAudio()
+    audio.is_playing = True
+    gate = MicGate(audio, True, tone_secs=1.0)
+    gate.agent_audio(np.zeros(960, dtype=np.int16))  # its track is silent between utterances
+    assert gate(_speaking()).any()
+    gate.agent_audio(tone(0.02, 48_000))
+    assert not gate(_speaking()).any()
+
+
+def test_without_a_wake_tone_the_gate_mutes_whatever_plays():
+    from roark_device.call import MicGate
+
+    audio = _ScriptedAudio()
+    audio.is_playing = True
+    assert not MicGate(audio, True)(_speaking()).any()
+    assert np.array_equal(MicGate(audio, False, tone_secs=1.0)(_speaking()), _speaking())
+
+
+async def test_the_agent_speaking_during_the_wake_tone_is_muted_in_a_call():
+    from roark_device.call import MicGate
+
+    h = Harness(mic=tone(2.0))
+
+    async def script():
+        await asyncio.sleep(0.2)
+        h.conn.agent_track.say(tone(0.5, 48_000))
+        await asyncio.sleep(0.4)
+        await h.message({"type": "ended", "reason": "completed"})
+
+    await run_with(h, h.call(gate=MicGate(h.audio, True, tone_secs=5.0)), script)
+    levels = [int(np.abs(f).max()) for f in h.mic.frames]
+    assert max(levels[:5]) > 1000 and levels.count(0) >= 20
+
+
+def test_trim_preroll_leads_into_the_audio_from_before_the_wake():
+    from roark_device.call import trim_preroll
+
+    quiet, loud = np.zeros(320, dtype=np.int16), _speaking()
+    before = [loud] * 10  # the end of the wake word
+    assert trim_preroll(before + [quiet] * 50, pre_wake=10) == []
+    assert len(trim_preroll(before + [loud] * 5, pre_wake=10)) == 15
+    assert len(trim_preroll([*before, *[quiet] * 4, loud], pre_wake=10)) == 11
+
+
+def test_trim_preroll_does_not_take_what_is_left_of_the_wake_tone_for_speech():
+    from roark_device.call import trim_preroll
+
+    quiet, left = np.zeros(320, dtype=np.int16), _speaking(500)  # about -39 dBFS
+    frames = [quiet] * 10 + [left] * 3 + [quiet] * 47
+    tone_heard = {"pre_wake": 10, "tone_end": 50, "tone_dbfs": -15.0}
+    assert trim_preroll(frames, **tone_heard) == []
+    assert len(trim_preroll([*frames, left], **tone_heard)) == 11  # after the tone it is speech
+    assert trim_preroll([*frames[:20], _speaking(), *frames], **tone_heard)  # louder than that

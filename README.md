@@ -251,7 +251,7 @@ The default engine is [microWakeWord](https://github.com/kahrendt/microWakeWord)
 
 ## Echo
 
-A Pi's speaker is close to its microphone, so by default the device is **half-duplex**: while the agent speaks (plus 350 ms of echo tail), the microphone sends silence. The agent never hears itself, but you can't interrupt it. To talk over the agent:
+A Pi's speaker is close to its microphone, so by default the device is **half-duplex**: while the agent speaks (plus 350 ms of echo tail), the microphone sends silence. The agent never hears itself, but you can't interrupt it. The wake tone is the exception: you can talk on through it ("hey Jarvis, turn on the light"), because the device filters the tone's notes out of the microphone instead of muting it. To talk over the agent:
 
 - use a headset, or a speakerphone with hardware echo cancellation, and set `half_duplex = false`; or
 - install SpeexDSP echo cancellation and set `echo_cancellation = true` and `half_duplex = false`:

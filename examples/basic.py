@@ -17,7 +17,7 @@ import sys
 from roark_device import DeviceState, RoarkDevice
 from roark_device.audio import SoundDeviceAudio
 from roark_device.events import AgentEvent, TranscriptEvent, TurnLatencyEvent
-from roark_device.wakeword import OpenWakeWordEngine, PushToTalk
+from roark_device.wakeword import MicroWakeWordEngine, PushToTalk
 
 
 def on_event(event: AgentEvent) -> None:
@@ -35,9 +35,9 @@ def on_state(state: DeviceState) -> None:
 async def main() -> None:
     logging.basicConfig(level=logging.INFO)
     if "--ptt" in sys.argv:
-        wake: PushToTalk | OpenWakeWordEngine = PushToTalk().listen_keyboard()
+        wake: PushToTalk | MicroWakeWordEngine = PushToTalk().listen_keyboard()
     else:
-        wake = OpenWakeWordEngine("hey_jarvis")
+        wake = MicroWakeWordEngine("hey_jarvis")
     device = RoarkDevice(
         api_key=os.environ["ROARK_API_KEY"],
         agent_id=os.environ["ROARK_AGENT_ID"],

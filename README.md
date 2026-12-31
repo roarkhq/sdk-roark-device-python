@@ -86,8 +86,8 @@ See [`deploy/roark-device.toml.example`](deploy/roark-device.toml.example) for e
 
 | Setting | Default | What it does |
 |---|---|---|
-| `wake_word` | `hey_jarvis` | `hey_jarvis`, `alexa`, `hey_mycroft`, `hey_rhasspy`, a path to your own `.onnx` model, `push-to-talk` or `porcupine` |
-| `wake_threshold` | `0.5` | Raise it if the device wakes by itself, lower it if it misses you |
+| `wake_word` | `hey_jarvis` | `hey_jarvis`, `alexa`, `hey_mycroft`, `okay_nabu` (microWakeWord, bundled), a path to your own microWakeWord `.json` or openWakeWord `.onnx` model, `push-to-talk` or `porcupine` |
+| `wake_threshold` | the model's own | Raise it if the device wakes by itself, lower it if it misses you. microWakeWord's `hey_jarvis` fires above 0.97; openWakeWord's default is 0.5. The scales differ, so don't carry a value from one engine to the other |
 | `input_device` / `output_device` | system default | PortAudio index or part of the name |
 | `half_duplex` | `true` | Mutes the microphone while the agent speaks, so it never hears itself |
 | `session_tools` | `false` | Sends the device's tools with each call (up to 64, full JSON Schema) for an agent whose `deviceToolSource` is `DEVICE`. See [Session tools and context](#session-tools-and-context) |
@@ -166,9 +166,9 @@ The unit runs as `pi`. Edit `User=` and the `ExecStart` path if yours differs. F
 ```python
 import asyncio
 from roark_device import RoarkDevice
-from roark_device.wakeword import OpenWakeWordEngine
+from roark_device.wakeword import MicroWakeWordEngine
 
-device = RoarkDevice(api_key="...", agent_id="...", wake_word=OpenWakeWordEngine("hey_jarvis"))
+device = RoarkDevice(api_key="...", agent_id="...", wake_word=MicroWakeWordEngine("hey_jarvis"))
 asyncio.run(device.run())
 ```
 
@@ -183,7 +183,8 @@ See [`examples/basic.py`](examples/basic.py).
 
 - **Audio:** anything implementing `roark_device.audio.AudioIO` (16 kHz mono int16 frames in, audio at any rate out). `SoundDeviceAudio` is the default. `MemoryAudio` scripts a microphone for tests. `VirtualAudio` is `SoundDeviceAudio` on virtual streams (a real-time scripted mic, a recording speaker), for the [simulator](#simulator-the-whole-device-headless).
 - **Wake word:** anything implementing `WakeWordEngine` (`feed(frame) -> bool`, `reset()`). The options are listed below.
-  - `OpenWakeWordEngine` is the default. It runs openWakeWord's ONNX models on onnxruntime.
+  - `MicroWakeWordEngine` is the default. It runs a microWakeWord TFLite streaming model through pymicro-wakeword: `hey_jarvis` (the default), `alexa`, `hey_mycroft`, `okay_nabu`, or the path to a `.json` manifest of your own.
+  - `OpenWakeWordEngine` runs an openWakeWord `.onnx` model of your own on onnxruntime (`[openwakeword]` extra).
   - `PushToTalk` triggers on Enter (`listen_keyboard()`), a GPIO button (`listen_gpio(17)`, `[gpio]` extra), or `press()` from your own code.
   - `PorcupineEngine` uses Picovoice Porcupine (`[porcupine]` extra and a Picovoice access key).
 
@@ -242,9 +243,11 @@ turn's words.
 
 ## Wake words
 
-The default engine runs [openWakeWord](https://github.com/dscripka/openWakeWord)'s pre-trained models directly on onnxruntime, with its exact streaming pipeline. The `openwakeword` package itself is not used: it requires `tflite-runtime` on Linux, which has no wheels for Python 3.12 or later. The models (about 5 MB) download on first use, or ahead of time with `roark-device download-models`, into `~/.cache/roark-device/openwakeword` (`$ROARK_DEVICE_MODEL_DIR` overrides). Each file's SHA-256 is checked.
+The default engine is [microWakeWord](https://github.com/kahrendt/microWakeWord), through [pymicro-wakeword](https://github.com/OHF-Voice/pymicro-wakeword) (the `[wakeword]` extra). It runs one small quantized TFLite streaming model (52 KB for `hey_jarvis`) on 10 ms audio features, with the TFLite C library bundled in the wheel. Nothing is downloaded. Its score is the mean of the model's last five probabilities, and it fires above the model's cutoff (0.97 for `hey_jarvis`). On a Mac it used about 18 times less CPU than openWakeWord's three-model pipeline did (0.04 against 0.67 CPU-seconds per minute of audio). Wheels are manylinux_2_35 (Raspberry Pi OS Bookworm or later, x86-64, arm64 and 32-bit arm) and macOS 15 or later.
 
-openWakeWord's pre-trained models are licensed by their author under **CC BY-NC-SA 4.0 (non-commercial)**. For a commercial product, [train your own](https://github.com/dscripka/openWakeWord#training-new-models) and set `wake_word = "/path/to/model.onnx"`, or use Porcupine.
+**Licenses.** pymicro-wakeword is Apache-2.0, and its bundled models are the ESPHome [micro-wake-word-models](https://github.com/esphome/micro-wake-word-models) collection, Apache-2.0 including the trained weights. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+**openWakeWord** still runs a model of your own: `wake_word = "/path/to/model.onnx"` (and the `[openwakeword]` extra). Its engine runs openWakeWord's exact streaming pipeline on onnxruntime, without the `openwakeword` package, which needs `tflite-runtime` and has no Linux wheels for Python 3.12 or later. Its two shared feature models download on first use, or with `roark-device download-models`, into `~/.cache/roark-device/openwakeword` (`$ROARK_DEVICE_MODEL_DIR` overrides), SHA-256 checked. openWakeWord's *pre-trained* wake models (`hey_jarvis_v0.1` and the rest) are **CC BY-NC-SA 4.0 (non-commercial)**. This package no longer names or downloads them. Releases up to 0.6.0 did. [docs/wake-word-training.md](docs/wake-word-training.md) has the notes for training a wake word of our own.
 
 ## Echo
 
@@ -413,7 +416,7 @@ Each scenario is a billed call, like any other. Keep CI suites short, and run `-
 `python -m roark_device.simulate` runs the real device loop on a virtual microphone and speaker,
 from a scenario file, and judges what happened. Only the two audio streams are virtual: a thread
 calls the same callbacks PortAudio would, every 20 ms on a real-time clock. The wake word engine
-(openWakeWord), the pre-wake buffer, the pre-roll, half-duplex, the resampling and the call itself
+(microWakeWord by default), the pre-wake buffer, the pre-roll, half-duplex, the resampling and the call itself
 (Opus over WebRTC, the edge link in persistent mode) are the code that runs on a Pi.
 
 ```bash
@@ -482,6 +485,11 @@ Steps: `silence: <secs>`; `wake`, `utterance` or `audio` with a WAV path, `{file
 plus four other phrases, and scores each on the real engine as the device hears it. `--score
 <dir>` scores your own recordings instead (files named `neg*.wav` are the negatives). For a
 model of your own, `--wake-word my_model.onnx --phrase "Hey Roark"` says your phrase instead.
+`--threshold` overrides the engine's own.
+
+[`sim/wake-fixtures/make_piper_fixtures.py`](sim/wake-fixtures/make_piper_fixtures.py) makes a
+larger set for `--score`: 120 "Hey Jarvis" clips from 60 Piper speakers and 192 negatives. Its voices'
+data is CC BY 4.0 (LibriTTS, VCTK). Unlike `say` output, those clips may be shipped as fixtures.
 
 ### Virtual audio on `run`
 
@@ -492,14 +500,13 @@ normal command with the virtual backend: the microphone plays the WAV, then sile
 
 ## Footprint and arm64
 
-The install is about 250 MB on disk (measured on macOS with Python 3.12). Most of it is onnxruntime, PyAV and pipecat's own dependencies, which is fine on a Pi 4 or 5 with a 16 GB or larger card. Every runtime dependency publishes **arm64 (aarch64) Linux wheels** for the versions pip resolves on Python 3.11 to 3.13 (checked against PyPI), so `pipx install` on Raspberry Pi OS needs no compiler. The exception is the optional `[aec]` extra, which builds against SpeexDSP. CI runs on x86-64 Linux only. There is no arm64 job yet (an emulated one would take too long to be worth it), so arm64 is checked by hand on a Pi before each release.
+The install is about 250 MB on disk (measured on macOS with Python 3.12). Most of it is onnxruntime (which pipecat needs), PyAV and pipecat's own dependencies, which is fine on a Pi 4 or 5 with a 16 GB or larger card. Every runtime dependency publishes **arm64 (aarch64) Linux wheels** for the versions pip resolves on Python 3.11 to 3.13 (checked against PyPI), so `pipx install` on Raspberry Pi OS needs no compiler. The `[wakeword]` extra's pymicro-wakeword wheels need glibc 2.35, so Raspberry Pi OS Bookworm or later. The exception is the optional `[aec]` extra, which builds against SpeexDSP. CI runs on x86-64 Linux only. There is no arm64 job yet (an emulated one would take too long to be worth it), so arm64 is checked by hand on a Pi before each release.
 
 ## Development
 
 ```bash
 python3.12 -m venv .venv && . .venv/bin/activate
-pip install -e '.[dev,wakeword]'
-roark-device download-models   # optional: runs the wake-word tests against the real models
+pip install -e '.[dev,wakeword]'   # the bundled wake model's tests need nothing more
 ruff check . && ruff format --check . && mypy && pytest
 ```
 

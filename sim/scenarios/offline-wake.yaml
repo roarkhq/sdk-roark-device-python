@@ -1,9 +1,9 @@
-# The wake loop alone, no network: the real openWakeWord engine on a `say` fixture.
+# The wake loop alone, no network: the real wake-word engine (microWakeWord) on a `say` fixture.
 name: offline-wake
 wake_word: hey_jarvis
 timeline:
   - silence: 1.0
-  - wake: {say: "Hey Jarvis", voice: Daniel, rate: 160}
+  - wake: {say: "Hey Jarvis", voice: Samantha, rate: 160}
   - silence: 2.0
 expect:
   wake: true

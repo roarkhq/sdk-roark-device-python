@@ -5,7 +5,8 @@
     python -m roark_device.simulate.fixtures --wake-word my_model.onnx --phrase "Hey Roark"
 
 Each clip is scored as the device hears it (1 s of silence either side, fed in 20 ms frames)
-by the real openWakeWord engine. Exit code 0 when at least one wake clip fires and no
+by the real wake-word engine (microWakeWord for the built-in names and .json models,
+openWakeWord for an .onnx). Exit code 0 when at least one wake clip fires and no
 negative clip does.
 """
 
@@ -15,6 +16,7 @@ import argparse
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
@@ -54,10 +56,8 @@ class Score:
     fired: bool
 
 
-def score_clip(engine: object, pcm: Pcm) -> tuple[float, bool]:
-    from roark_device.wakeword.openwakeword import OpenWakeWordEngine
-
-    assert isinstance(engine, OpenWakeWordEngine)
+def score_clip(engine: Any, pcm: Pcm) -> tuple[float, bool]:
+    """The clip's highest score and whether it fired, on an engine with ``last_score``."""
     pad = np.zeros(SAMPLE_RATE, dtype=np.int16)
     audio = np.concatenate((pad, pcm, pad))
     engine.reset()
@@ -88,17 +88,19 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument(
         "--phrase", default=WAKE_PHRASE, help="what the wake clips say, for your own model"
     )
-    p.add_argument("--threshold", type=float, default=0.5)
+    p.add_argument("--threshold", type=float, help="default: the engine's own (the model's cutoff)")
     args = p.parse_args(argv)
 
-    from roark_device.wakeword.openwakeword import OpenWakeWordEngine
+    from roark_device.cli import wake_word_engine
+    from roark_device.wakeword.models import check_wake_word
 
+    check_wake_word(args.wake_word)
     if args.score:
         found = sorted(Path(args.score).glob("*.wav"))
         clips = [(f, not f.name.startswith("neg"), f.name) for f in found]
     else:
         clips = make_fixtures(Path(args.out), args.phrase)
-    engine = OpenWakeWordEngine(args.wake_word, threshold=args.threshold)
+    engine = wake_word_engine(args.wake_word, args.threshold)
     scores = []
     for path, positive, label in clips:
         best, fired = score_clip(engine, read_wav(path))

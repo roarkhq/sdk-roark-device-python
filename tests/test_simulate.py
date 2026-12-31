@@ -28,7 +28,6 @@ from roark_device.config import DeviceConfig, load_config
 from roark_device.errors import ConfigError
 from roark_device.simulate.runner import run_simulation
 from roark_device.simulate.scenario import ClipStep, SilenceStep, WaitStep, load_scenario
-from roark_device.wakeword import models
 from roark_device.wakeword.openwakeword import OpenWakeWordEngine
 
 
@@ -253,20 +252,14 @@ async def test_offline_quiet_audio_does_not_wake(tmp_path):
     assert outcome.summary["states"][-1]["state"] == "stopped"
 
 
-_HAVE_MODELS = all(
-    (models.model_dir() / n).exists()
-    for n in (*models.FEATURE_MODELS, models.WAKE_WORDS[models.DEFAULT_WAKE_WORD])
-)
-
-
 @pytest.mark.skipif(sys.platform != "darwin" or shutil.which("say") is None, reason="macOS say")
-@pytest.mark.skipif(not _HAVE_MODELS, reason="openWakeWord models not downloaded")
 def test_the_real_model_fires_on_a_say_fixture_and_not_on_another_phrase(tmp_path):
-    pytest.importorskip("onnxruntime")
+    pytest.importorskip("pymicro_wakeword")
     from roark_device.simulate.fixtures import score_clip
     from roark_device.simulate.scenario import SayAudio
+    from roark_device.wakeword.microwakeword import MicroWakeWordEngine
 
-    engine = OpenWakeWordEngine("hey_jarvis", download=False)
+    engine = MicroWakeWordEngine("hey_jarvis")
     wake = read_wav(SayAudio("Hey Jarvis", "Samantha", 140).render(tmp_path))
     other = read_wav(SayAudio("What is the weather like today", "Samantha", 140).render(tmp_path))
     assert score_clip(engine, wake)[1]

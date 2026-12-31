@@ -42,15 +42,6 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[dev,wakeword]"
-      # The real openWakeWord models, so the wake-word tests run against them too.
-      # Checksums are pinned in roark_device/wakeword/models.py.
-      - name: Cache wake-word models
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/roark-device/openwakeword
-          key: openwakeword-v0.5.1
-      - name: Download wake-word models
-        run: roark-device download-models
       # No Roark API is reachable from here or needed: the handshake runs against a
       # fake API on 127.0.0.1, and the WebRTC loopback test uses host candidates only.
       - name: Test

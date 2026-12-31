@@ -48,10 +48,13 @@ class DeviceConfig:
     # knows the local time. Detected when unset: $TZ, /etc/timezone, /etc/localtime.
     timezone: str | None = None
 
-    # "hey_jarvis" (or another pre-trained openWakeWord name), a path to an .onnx model,
-    # "push-to-talk", or "porcupine".
+    # "hey_jarvis" (or another built-in microWakeWord name: alexa, hey_mycroft, okay_nabu),
+    # a path to a microWakeWord .json or openWakeWord .onnx model, "push-to-talk", or
+    # "porcupine".
     wake_word: str = DEFAULT_WAKE_WORD
-    wake_threshold: float = 0.5
+    # None: the engine's own (the model's cutoff for microWakeWord, 0.97 for hey_jarvis;
+    # 0.5 for openWakeWord). The two engines' scores are not on the same scale.
+    wake_threshold: float | None = None
     # Push-to-talk on a GPIO pin (BCM) in addition to, or instead of, the keyboard.
     push_to_talk_gpio: int | None = None
     porcupine_access_key: str | None = None

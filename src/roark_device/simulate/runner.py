@@ -1,7 +1,7 @@
 """Run one simulator scenario: the real device loop on virtual audio, then a summary.
 
 Everything but the two audio streams is the device's real path: ``RoarkDevice.run(once=True)``
-with the real openWakeWord engine, the pre-wake buffer, the pre-roll, half-duplex, the
+with the real wake-word engine, the pre-wake buffer, the pre-roll, half-duplex, the
 resampling, and the call itself (the edge link in persistent mode, else mint and join), with
 Opus over WebRTC. The microphone plays the scenario's timeline at real-time pace; the speaker
 keeps what it played. ``offline`` stops at the wake: the call is replaced by a stub, so the

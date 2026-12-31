@@ -8,7 +8,38 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Changed
+
+- **The default wake-word engine is microWakeWord** (`MicroWakeWordEngine`, through
+  pymicro-wakeword), with its bundled Apache-2.0 `hey_jarvis` model. `wake_word =
+  "hey_jarvis"` keeps working, on the new engine. `alexa`, `hey_mycroft` and the new
+  `okay_nabu` are also bundled. A microWakeWord model of your own is the path to its `.json`
+  manifest. Nothing is downloaded for any of them. On a Mac it used about 18 times less
+  CPU than openWakeWord did (0.04 against 0.67 CPU-seconds per minute of audio). The
+  licenses of the engine and its models are in `THIRD_PARTY_NOTICES.md`.
+- **openWakeWord's non-commercial models are gone.** Their license is CC BY-NC-SA 4.0. They
+  were `hey_jarvis_v0.1`, `alexa_v0.1`, `hey_mycroft_v0.1` and `hey_rhasspy_v0.1`, and
+  roark-device no longer names, downloads or checksums them. `OpenWakeWordEngine` (now the
+  `[openwakeword]` extra) runs an `.onnx` of your own, and its `wake_word` argument is now
+  required. `wake_word = "hey_rhasspy"` is refused, with a message that says why.
+- `wake_threshold` defaults to the engine's own: the model's cutoff for microWakeWord (0.97
+  for `hey_jarvis`), and 0.5 for openWakeWord. **If your roark-device.toml sets
+  `wake_threshold = 0.5`, as the old example did, delete the line.** At 0.5 microWakeWord
+  wakes far too easily.
+- The `[wakeword]` extra is now `pymicro-wakeword` (manylinux_2_35 wheels, which need
+  Raspberry Pi OS Bookworm or later, and macOS 15 or later). onnxruntime moved to
+  `[openwakeword]`, and pipecat still installs it.
+- `roark-device download-models` fetches only openWakeWord's two feature models, which an
+  `.onnx` of your own needs. The default needs no download.
+- The fixture scorer (`python -m roark_device.simulate.fixtures`) scores on any engine
+  (microWakeWord by default), and `--threshold` defaults to the engine's own.
+
 ### Added
+
+- `sim/wake-fixtures/make_piper_fixtures.py`: a wake-word fixture set from Piper voices
+  whose data is CC BY 4.0 (120 "Hey Jarvis" clips from 60 speakers, 192 negatives), for
+  `--score`.
+- `docs/wake-word-training.md`: the notes for training a wake word of our own, on hold.
 
 - `python -m roark_device.simulate.fixtures --phrase "Hey Roark"`: the wake clips say that
   phrase instead of "Hey Jarvis", so a model of your own (`--wake-word my_model.onnx`) is

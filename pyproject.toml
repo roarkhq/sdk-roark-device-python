@@ -40,9 +40,13 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# The default wake-word engine runs openWakeWord's ONNX models. onnxruntime already
-# arrives with pipecat today; the extra keeps that explicit if pipecat ever drops it.
-wakeword = ["onnxruntime>=1.17,<2"]
+# The default wake-word engine: microWakeWord through pymicro-wakeword (Apache-2.0), which
+# bundles the TFLite C library and its models (Apache-2.0, weights included). Wheels:
+# manylinux_2_35 x86_64/aarch64/armv7l (Raspberry Pi OS Bookworm or later), macOS 15+.
+wakeword = ["pymicro-wakeword>=2.5,<3"]
+# openWakeWord's engine, for an .onnx model of your own. onnxruntime already arrives
+# with pipecat today; the extra keeps that explicit if pipecat ever drops it.
+openwakeword = ["onnxruntime>=1.17,<2"]
 # Picovoice Porcupine as the wake-word engine (needs a free Picovoice access key).
 porcupine = ["pvporcupine>=3,<5"]
 # Acoustic echo cancellation through SpeexDSP. Builds from source: needs
@@ -72,7 +76,7 @@ Issues = "https://github.com/roarkhq/sdk-roark-device-python/issues"
 packages = ["src/roark_device"]
 
 [tool.hatch.build.targets.sdist]
-include = ["src", "tests", "deploy", "examples", "README.md", "LICENSE", "CHANGELOG.md"]
+include = ["src", "tests", "deploy", "examples", "docs", "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md", "CHANGELOG.md"]
 
 [tool.ruff]
 line-length = 100
@@ -90,7 +94,7 @@ warn_unused_ignores = true
 files = ["src/roark_device"]
 
 [[tool.mypy.overrides]]
-module = ["aiortc.*", "av.*", "sounddevice", "pvporcupine", "speexdsp", "gpiozero", "onnxruntime", "yaml"]
+module = ["aiortc.*", "av.*", "sounddevice", "pvporcupine", "speexdsp", "gpiozero", "onnxruntime", "pymicro_wakeword", "yaml"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]

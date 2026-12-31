@@ -7,7 +7,6 @@ Bug reports, docs, tests and code are all welcome. For security issues, follow [
 ```bash
 python3.12 -m venv .venv && . .venv/bin/activate
 pip install -e '.[dev,wakeword]'
-roark-device download-models    # optional: runs the wake-word tests against the real models
 ```
 
 ## Checks

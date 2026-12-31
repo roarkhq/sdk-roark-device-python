@@ -59,7 +59,7 @@ def fixture_audio():
 
 
 def test_the_prerecorded_fixture_fires_once_during_the_sound(fixture_audio):
-    engine = OpenWakeWordEngine(runtime=LoudnessRuntime(), threshold=0.5)
+    engine = OpenWakeWordEngine("custom.onnx", runtime=LoudnessRuntime(), threshold=0.5)
     assert isinstance(engine, WakeWordEngine)
     fired = detections(engine, fixture_audio)
     assert len(fired) == 1
@@ -67,23 +67,23 @@ def test_the_prerecorded_fixture_fires_once_during_the_sound(fixture_audio):
 
 
 def test_one_score_per_80ms_block(fixture_audio):
-    engine = OpenWakeWordEngine(runtime=LoudnessRuntime())
+    engine = OpenWakeWordEngine("custom.onnx", runtime=LoudnessRuntime())
     scores = [s for frame in frames_of(fixture_audio) for s in engine.scores(frame)]
     assert len(scores) == fixture_audio.size // BLOCK_SAMPLES
     assert scores[:5] == [0.0] * 5  # warm-up, as openWakeWord does
 
 
 def test_frame_size_does_not_change_the_scores(fixture_audio):
-    small = OpenWakeWordEngine(runtime=LoudnessRuntime())
-    large = OpenWakeWordEngine(runtime=LoudnessRuntime())
+    small = OpenWakeWordEngine("custom.onnx", runtime=LoudnessRuntime())
+    large = OpenWakeWordEngine("custom.onnx", runtime=LoudnessRuntime())
     a = [s for f in frames_of(fixture_audio, 320) for s in small.scores(f)]
     b = [s for f in frames_of(fixture_audio, 1280) for s in large.scores(f)]
-    c = OpenWakeWordEngine(runtime=LoudnessRuntime()).scores(fixture_audio)
+    c = OpenWakeWordEngine("custom.onnx", runtime=LoudnessRuntime()).scores(fixture_audio)
     assert a == b == c
 
 
 def test_cooldown_and_repeat(fixture_audio):
-    engine = OpenWakeWordEngine(runtime=LoudnessRuntime(), cooldown_secs=2.0)
+    engine = OpenWakeWordEngine("custom.onnx", runtime=LoudnessRuntime(), cooldown_secs=2.0)
     twice = np.concatenate((fixture_audio, fixture_audio))
     fired = detections(engine, twice)
     assert len(fired) == 2
@@ -91,12 +91,12 @@ def test_cooldown_and_repeat(fixture_audio):
 
 
 def test_patience_longer_than_the_sound_never_fires(fixture_audio):
-    engine = OpenWakeWordEngine(runtime=LoudnessRuntime(), patience=20)
+    engine = OpenWakeWordEngine("custom.onnx", runtime=LoudnessRuntime(), patience=20)
     assert detections(engine, fixture_audio) == []
 
 
 def test_reset_forgets_half_heard_audio(fixture_audio):
-    engine = OpenWakeWordEngine(runtime=LoudnessRuntime(), patience=3)
+    engine = OpenWakeWordEngine("custom.onnx", runtime=LoudnessRuntime(), patience=3)
     head = fixture_audio[: int(1.15 * 16_000)]  # just into the chirp
     assert detections(engine, head) == []
     engine.reset()
@@ -106,7 +106,7 @@ def test_reset_forgets_half_heard_audio(fixture_audio):
 
 def test_threshold_is_validated():
     with pytest.raises(ValueError):
-        OpenWakeWordEngine(runtime=LoudnessRuntime(), threshold=1.5)
+        OpenWakeWordEngine("custom.onnx", runtime=LoudnessRuntime(), threshold=1.5)
 
 
 def test_unknown_wake_word_names_the_choices(tmp_path):
@@ -125,42 +125,136 @@ def test_a_model_with_the_wrong_checksum_is_refused(tmp_path):
         models.ensure_model("melspectrogram.onnx", tmp_path)
 
 
-# --- the real openWakeWord models, when they are on this machine ---------------------------------
-
-_MODEL_DIR = models.model_dir()
-_HAVE_MODELS = all(
-    (_MODEL_DIR / name).exists()
-    for name in (*models.FEATURE_MODELS, models.WAKE_WORDS[models.DEFAULT_WAKE_WORD])
-)
-real_models = pytest.mark.skipif(
-    not _HAVE_MODELS, reason="openWakeWord models not downloaded (roark-device download-models)"
-)
+def test_openwakewords_non_commercial_models_are_neither_named_nor_downloaded():
+    assert not any(name.endswith("_v0.1.onnx") for name in models.CHECKSUMS)
+    assert set(models.FEATURE_MODELS) == set(models.CHECKSUMS)
+    with pytest.raises(FileNotFoundError, match="CC BY-NC-SA"):
+        models.check_wake_word("hey_rhasspy")
 
 
-@real_models
-def test_real_model_ignores_a_sound_that_is_not_the_wake_word(fixture_audio):
-    pytest.importorskip("onnxruntime")
-    engine = OpenWakeWordEngine("hey_jarvis", model_dir=_MODEL_DIR, download=False)
-    scores = [s for frame in frames_of(fixture_audio) for s in engine.scores(frame)]
-    assert len(scores) == fixture_audio.size // BLOCK_SAMPLES
-    assert max(scores) < 0.2
+def test_the_default_wake_word_is_microwakewords():
+    assert models.DEFAULT_WAKE_WORD == "hey_jarvis"
+    assert models.DEFAULT_WAKE_WORD in models.WAKE_WORDS
+    models.check_wake_word("hey_jarvis")  # bundled: nothing to download or find
+
+
+def test_a_missing_microwakeword_manifest_is_refused(tmp_path):
+    with pytest.raises(FileNotFoundError, match="manifest"):
+        models.check_wake_word(str(tmp_path / "mine.json"))
+
+
+# --- microWakeWord ------------------------------------------------------------------------------
+
+
+class LoudModel:
+    """Stands in for a microWakeWord model: probability 1 for loud features, else 0.
+
+    Like the real one, it is fed 10 ms features (30 ms strides) and its score is the
+    mean of its last ``window`` probabilities.
+    """
+
+    probability_cutoff = 0.9
+
+    def __init__(self, window: int = 3) -> None:
+        self.window = window
+        self.resets = 0
+        self.reset()
+
+    def process_streaming_prob(self, features):
+        self._pending.append(features)
+        if len(self._pending) < 3:
+            return 0.0
+        loud = max(self._pending) > 1000
+        self._pending = []
+        self._probs = [*self._probs, 1.0 if loud else 0.0][-self.window :]
+        return sum(self._probs) / self.window
+
+    def reset(self) -> None:
+        self._pending: list[float] = []
+        self._probs: list[float] = []
+        self.resets += 1
+
+
+class LoudFeatures:
+    """One "feature" (the 10 ms block's peak) per 160 samples, as the micro frontend's hop."""
+
+    def __init__(self) -> None:
+        self._buf = np.zeros(0, dtype=np.int16)
+
+    def process_streaming(self, audio_bytes):
+        self._buf = np.concatenate((self._buf, np.frombuffer(audio_bytes, dtype=np.int16)))
+        while self._buf.size >= 160:
+            yield float(np.abs(self._buf[:160]).max())
+            self._buf = self._buf[160:]
+
+
+def micro(**kw):
+    from roark_device.wakeword.microwakeword import MicroWakeWordEngine
+
+    model = kw.pop("model", None) or LoudModel()
+    return MicroWakeWordEngine("hey_jarvis", model=model, features=LoudFeatures, **kw)
+
+
+def test_microwakeword_fires_once_on_a_loud_sound_and_stays_quiet_in_the_cooldown():
+    engine = micro(cooldown_secs=2.0)
+    assert isinstance(engine, WakeWordEngine)
+    assert engine.threshold == 0.9  # the model's cutoff by default
+    loud = (np.ones(16_000) * 8000).astype(np.int16)
+    quiet = np.zeros(16_000 * 2, dtype=np.int16)
+    times = detections(engine, np.concatenate((quiet, loud, quiet, loud)))
+    assert len(times) == 2
+    assert 2.0 < times[0] < 2.2  # three 30 ms strides into the sound
+    assert times[1] - times[0] > 2.0
+    assert engine.last_score == 1.0
+
+
+def test_microwakeword_threshold_overrides_the_cutoff_and_is_validated():
+    assert micro(threshold=0.4).threshold == 0.4
+    with pytest.raises(ValueError):
+        micro(threshold=1.0)
+
+
+def test_microwakeword_reset_clears_the_model_and_the_cooldown():
+    model = LoudModel()
+    engine = micro(model=model)
+    loud = (np.ones(8_000) * 8000).astype(np.int16)
+    assert detections(engine, loud)
     engine.reset()
+    assert model.resets == 3  # the model's own, the engine's first, this one
+    assert engine.last_score == 0.0
+    assert detections(engine, loud)  # no cooldown carried over
+
+
+_needs_micro = pytest.mark.skipif(
+    __import__("importlib").util.find_spec("pymicro_wakeword") is None,
+    reason="pymicro-wakeword not installed (the wakeword extra)",
+)
+
+
+@_needs_micro
+def test_the_bundled_model_ignores_a_sound_that_is_not_the_wake_word(fixture_audio):
+    from roark_device.wakeword.microwakeword import MicroWakeWordEngine
+
+    engine = MicroWakeWordEngine()
+    assert engine.name == "hey_jarvis" and engine.threshold == pytest.approx(0.97)
     assert detections(engine, fixture_audio) == []
+    assert 0.0 <= engine.last_score < 0.5
 
 
 _SAMPLE = os.environ.get("ROARK_DEVICE_WAKE_SAMPLE")
 
 
-@real_models
+@_needs_micro
 @pytest.mark.skipif(
     not _SAMPLE, reason="set ROARK_DEVICE_WAKE_SAMPLE to a 16 kHz wav of 'hey jarvis'"
 )
-def test_real_model_hears_the_wake_word():
-    pytest.importorskip("onnxruntime")
+def test_the_bundled_model_hears_the_wake_word():
+    from roark_device.wakeword.microwakeword import MicroWakeWordEngine
+
     with wave.open(str(Path(_SAMPLE or ""))) as w:
         speech = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16)
     pad = np.zeros(32_000, dtype=np.int16)
-    engine = OpenWakeWordEngine("hey_jarvis", model_dir=_MODEL_DIR, download=False)
+    engine = MicroWakeWordEngine()
     assert len(detections(engine, np.concatenate((pad, speech, pad)))) == 1
 
 

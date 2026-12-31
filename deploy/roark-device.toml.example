@@ -7,10 +7,13 @@
 # ($TZ, /etc/timezone, /etc/localtime); ROARK_TIMEZONE also sets it.
 # timezone = "Europe/Malta"
 
-# Wake word: a pre-trained openWakeWord model (hey_jarvis, alexa, hey_mycroft, hey_rhasspy),
-# a path to your own .onnx model, "push-to-talk", or "porcupine".
+# Wake word: a bundled microWakeWord model (hey_jarvis, alexa, hey_mycroft, okay_nabu), a
+# path to your own microWakeWord .json or openWakeWord .onnx model, "push-to-talk", or
+# "porcupine".
 wake_word = "hey_jarvis"
-wake_threshold = 0.5
+# Unset: the model's own cutoff (0.97 for hey_jarvis). An openWakeWord .onnx defaults to 0.5.
+# The engines' scores differ in scale, so a value tuned for one is wrong for the other.
+# wake_threshold = 0.97
 # push_to_talk_gpio = 17          # a button on GPIO 17 (BCM), with wake_word = "push-to-talk"
 # porcupine_keywords = ["porcupine"]
 

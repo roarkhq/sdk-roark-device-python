@@ -1,4 +1,7 @@
-"""openWakeWord, run directly on onnxruntime: the default wake-word engine.
+"""openWakeWord, run directly on onnxruntime: the engine for an .onnx model of your own.
+
+openWakeWord's pre-trained models are CC BY-NC-SA 4.0 (non-commercial), so this
+package neither downloads nor names them; the default engine is microWakeWord.
 
 openWakeWord scores audio in three ONNX models: a mel spectrogram, a shared speech
 embedding, then a small per-wake-word classifier over the last 16 embeddings
@@ -110,17 +113,17 @@ class OnnxRuntime:
 
 
 class OpenWakeWordEngine:
-    """Detects a wake word with openWakeWord's models.
+    """Detects a wake word with an openWakeWord model.
 
-    ``wake_word`` is a pre-trained name (``hey_jarvis``, ``alexa``, ``hey_mycroft``,
-    ``hey_rhasspy``) or a path to your own model. A detection needs ``patience``
-    consecutive 80 ms blocks at or above ``threshold``; after one, the engine stays
-    quiet for ``cooldown_secs`` so a single utterance cannot trigger twice.
+    ``wake_word`` is the path to your own .onnx model, trained with openWakeWord. A
+    detection needs ``patience`` consecutive 80 ms blocks at or above ``threshold``;
+    after one, the engine stays quiet for ``cooldown_secs``, so a single utterance
+    cannot trigger twice.
     """
 
     def __init__(
         self,
-        wake_word: str = models.DEFAULT_WAKE_WORD,
+        wake_word: str,
         *,
         threshold: float = 0.5,
         patience: int = 1,

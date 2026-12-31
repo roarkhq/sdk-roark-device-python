@@ -1,9 +1,15 @@
-"""openWakeWord's pre-trained ONNX models: where they come from and where they are kept.
+"""Which wake word a name means, and openWakeWord's feature models for an .onnx of your own.
 
-The models are downloaded on first use from openWakeWord's public GitHub release,
-not shipped in this package. They are licensed by their author under CC BY-NC-SA
-4.0 (non-commercial); the openWakeWord code is Apache 2.0. For a commercial
-product, train your own model (openWakeWord documents how) and pass its path.
+The default engine is microWakeWord (wakeword/microwakeword.py), whose models are
+bundled with pymicro-wakeword under Apache-2.0: nothing is downloaded for them.
+
+openWakeWord's engine runs only a model you bring (a path to an .onnx). It needs
+openWakeWord's two shared feature models, downloaded on first use from its public
+release. Those are not wake words: the embedding is Google's speech_embedding
+(Apache-2.0), and the mel spectrogram is torch's, exported to ONNX by openWakeWord
+(whose code is Apache-2.0; its README gives this file no license of its own).
+openWakeWord's pre-trained wake models (hey_jarvis_v0.1 and the rest) are CC BY-NC-SA
+4.0, non-commercial, and this package no longer downloads them.
 """
 
 from __future__ import annotations
@@ -16,6 +22,14 @@ import urllib.request
 from pathlib import Path
 
 from roark_device.errors import WakeWordError
+from roark_device.wakeword.microwakeword import (
+    BUILTIN_WAKE_WORDS,
+    DEFAULT_WAKE_WORD,
+    check_micro_wake_word,
+    is_micro_wake_word,
+)
+
+__all__ = ["DEFAULT_WAKE_WORD", "FEATURE_MODELS", "WAKE_WORDS", "download_all", "ensure_model"]
 
 logger = logging.getLogger(__name__)
 
@@ -25,23 +39,16 @@ RELEASE_URL = "https://github.com/dscripka/openWakeWord/releases/download/v0.5.1
 CHECKSUMS: dict[str, str] = {
     "melspectrogram.onnx": "ba2b0e0f8b7b875369a2c89cb13360ff53bac436f2895cced9f479fa65eb176f",
     "embedding_model.onnx": "70d164290c1d095d1d4ee149bc5e00543250a7316b59f31d056cff7bd3075c1f",
-    "hey_jarvis_v0.1.onnx": "94a13cfe60075b132f6a472e7e462e8123ee70861bc3fb58434a73712ee0d2cb",
-    "alexa_v0.1.onnx": "6ff566a01d12670e8d9e3c59da32651db1575d17272a601b7f8a39283dfbae3e",
-    "hey_mycroft_v0.1.onnx": "c2a311e8fa1338de89c31b3b46dc4dffd4af2f9a8d6ddead48893c2d301b1f18",
-    "hey_rhasspy_v0.1.onnx": "5a9b3ed3be2910e35780e097905aa9f35a9c10038df47914cf2b3ec4d670f6ea",
 }
 
 FEATURE_MODELS = ("melspectrogram.onnx", "embedding_model.onnx")
 
-# Short names for the pre-trained wake words.
-WAKE_WORDS: dict[str, str] = {
-    "hey_jarvis": "hey_jarvis_v0.1.onnx",
-    "alexa": "alexa_v0.1.onnx",
-    "hey_mycroft": "hey_mycroft_v0.1.onnx",
-    "hey_rhasspy": "hey_rhasspy_v0.1.onnx",
-}
+# The built-in wake words: microWakeWord's, bundled (Apache-2.0).
+WAKE_WORDS: tuple[str, ...] = BUILTIN_WAKE_WORDS
 
-DEFAULT_WAKE_WORD = "hey_jarvis"
+# openWakeWord's non-commercial wake model this package used to download, and has no
+# Apache-2.0 equivalent for.
+_REMOVED = {"hey_rhasspy": "hey_rhasspy_v0.1.onnx"}
 
 
 def model_dir() -> Path:
@@ -95,9 +102,7 @@ def ensure_model(filename: str, directory: Path | None = None, *, download: bool
 def resolve_wake_word(
     name_or_path: str, directory: Path | None = None, *, download: bool = True
 ) -> Path:
-    """A wake word's model file: a pre-trained name (``hey_jarvis``) or a path to your own .onnx."""
-    if name_or_path in WAKE_WORDS:
-        return ensure_model(WAKE_WORDS[name_or_path], directory, download=download)
+    """An openWakeWord model of your own: the path to its .onnx, checked to exist."""
     path = Path(name_or_path).expanduser()
     if path.suffix == ".onnx" and path.exists():
         return path
@@ -106,12 +111,23 @@ def resolve_wake_word(
 
 def unknown_wake_word(name: str) -> str:
     known = ", ".join(sorted(WAKE_WORDS))
-    return f"wake word {name!r} is neither one of {known} nor an existing .onnx file"
+    if name in _REMOVED:
+        return (
+            f"wake word {name!r} was openWakeWord's {_REMOVED[name]}, licensed CC BY-NC-SA 4.0 "
+            "(non-commercial), which this package no longer downloads. Use one of "
+            f"{known}, or the path to an .onnx model you may use"
+        )
+    return (
+        f"wake word {name!r} is neither one of {known}, nor an existing .onnx "
+        "(openWakeWord) or .json (microWakeWord) model"
+    )
 
 
 def check_wake_word(name_or_path: str) -> None:
-    """Refuse a wake word that resolve_wake_word would refuse, without downloading anything."""
-    if name_or_path in WAKE_WORDS:
+    """Refuse a wake word no engine would load, without downloading anything."""
+    if is_micro_wake_word(name_or_path):
+        if name_or_path not in BUILTIN_WAKE_WORDS:
+            check_micro_wake_word(name_or_path)
         return
     path = Path(name_or_path).expanduser()
     if path.suffix == ".onnx" and path.exists():
@@ -119,9 +135,6 @@ def check_wake_word(name_or_path: str) -> None:
     raise WakeWordError(unknown_wake_word(name_or_path))
 
 
-def download_all(wake_words: list[str] | None = None, directory: Path | None = None) -> list[Path]:
-    """Fetch the feature models and the given wake words (default: the default wake word)."""
-    paths = [ensure_model(name, directory) for name in FEATURE_MODELS]
-    for word in wake_words or [DEFAULT_WAKE_WORD]:
-        paths.append(resolve_wake_word(word, directory))
-    return paths
+def download_all(directory: Path | None = None) -> list[Path]:
+    """Fetch openWakeWord's feature models, which an .onnx model of your own needs."""
+    return [ensure_model(name, directory) for name in FEATURE_MODELS]

@@ -4,7 +4,7 @@ roark-device run --agent <agent id>        wake word → call → back to listen
 roark-device run --push-to-talk            press Enter instead of a wake word
 roark-device test-mic                      levels, a 3 s record and playback
 roark-device devices                       the audio devices PortAudio sees
-roark-device download-models               fetch the wake-word models ahead of time
+roark-device download-models               fetch the feature models an .onnx wake word needs
 roark-device tools myapp.tools:device      print registered tools as JSON schemas
 roark-device tools --builtin               the built-in tools' entries (get_time, get_weather)
 roark-device eval evals/                   scripted conversations, pass or fail per scenario
@@ -115,9 +115,18 @@ def build_wake_word(config: DeviceConfig, *, keyboard: bool) -> Any:
         if not config.porcupine_access_key:
             raise ConfigError("wake_word = 'porcupine' needs PICOVOICE_ACCESS_KEY")
         return PorcupineEngine(config.porcupine_access_key, keywords=config.porcupine_keywords)
+    return wake_word_engine(word, config.wake_threshold)
+
+
+def wake_word_engine(word: str, threshold: float | None = None) -> Any:
+    """The engine for a model: microWakeWord's (a built-in name or a .json), else openWakeWord's."""
+    from roark_device.wakeword.microwakeword import MicroWakeWordEngine, is_micro_wake_word
+
+    if is_micro_wake_word(word):
+        return MicroWakeWordEngine(word, threshold=threshold)
     from roark_device.wakeword.openwakeword import OpenWakeWordEngine
 
-    return OpenWakeWordEngine(word, threshold=config.wake_threshold)
+    return OpenWakeWordEngine(word, threshold=0.5 if threshold is None else threshold)
 
 
 def _print_event(event: Any) -> None:
@@ -366,8 +375,8 @@ def _parser() -> argparse.ArgumentParser:
         p.add_argument("--output-device", help="PortAudio output device: index or part of its name")
         p.add_argument(
             "--wake-word",
-            help="hey_jarvis, alexa, hey_mycroft, hey_rhasspy, a .onnx path, "
-            "push-to-talk or porcupine",
+            help="hey_jarvis, alexa, hey_mycroft, okay_nabu, a microWakeWord .json or "
+            "openWakeWord .onnx path, push-to-talk or porcupine",
         )
         p.add_argument(
             "--audio",
@@ -434,8 +443,12 @@ def _parser() -> argparse.ArgumentParser:
 
     sub.add_parser("devices", help="list audio devices")
 
-    dl = sub.add_parser("download-models", help="fetch the openWakeWord models")
-    dl.add_argument("wake_words", nargs="*", help="pre-trained wake words (default hey_jarvis)")
+    dl = sub.add_parser(
+        "download-models",
+        help="fetch openWakeWord's feature models, for an .onnx wake word of your own "
+        "(the built-in wake words are bundled)",
+    )
+    dl.add_argument("wake_words", nargs="*", help="wake words to check are available")
 
     tools = sub.add_parser(
         "tools", help="print device tools as the entries to add to the agent's tools"
@@ -474,10 +487,16 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "download-models":
             _setup_logging("INFO")
-            from roark_device.wakeword.models import download_all
+            from roark_device.wakeword.models import check_wake_word, download_all
 
-            for path in download_all(args.wake_words or None):
+            for word in args.wake_words:
+                check_wake_word(word)
+            for path in download_all():
                 print(path)
+            print(
+                "The built-in wake words (microWakeWord) are bundled and need no download.",
+                file=sys.stderr,
+            )
             return 0
         if args.command == "tools":
             session = {"session_tools": True} if args.session_tools else {}

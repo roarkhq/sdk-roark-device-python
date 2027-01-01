@@ -24,6 +24,8 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   `EchoPath` an `impulse_response`. `roark_device.audio.rooms` has the responses. They are
   synthesised with pyroomacoustics (MIT), by `sim/rooms/make_impulse_responses.py`, and there
   is no new dependency. Steps without these play the same samples as before.
+- Simulator: `summary.json` has `events_received`, how many agent events of each type reached
+  the device. An empty `turn_latency` next to other events means that the agent sent none.
 - Simulator: `barge_in` on a scenario says the caller talks over the agent. It is refused on a
   half-duplex device, which would mute the caller. `summary.json` has a `device` block with the
   profile, the duplex and the echo path, and a `room` block.

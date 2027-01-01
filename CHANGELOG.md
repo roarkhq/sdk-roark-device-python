@@ -6,6 +6,8 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.8.0] - 2027-01-01
+
 ### Added
 
 - Simulator: an echo path. `VirtualAudio(echo_path=EchoPath(level_db, delay_ms))` makes the
@@ -34,7 +36,6 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 - Simulator: `echo_cancellation = true` in the config was ignored. `run_simulation` now puts
   the SpeexDSP canceller in the path, which needs the `[aec]` extra.
-
 - Simulator: with an `input_rate` other than 16 kHz, `run_simulation` played the 16 kHz
   timeline at the microphone's rate, so a 48 kHz microphone heard everything three times too
   fast and too high. The timeline is now resampled to the microphone's rate.

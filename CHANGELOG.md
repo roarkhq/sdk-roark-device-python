@@ -6,7 +6,23 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Added
+
+- Simulator: an echo path. `VirtualAudio(echo_path=EchoPath(level_db, delay_ms))` makes the
+  virtual microphone hear the speaker, at that level against what was played and that much
+  later. `run_simulation(echo_path=...)` takes one too. Without one, nothing changes.
+- Simulator: device profiles (`roark_device.simulate.PROFILES`, `run_simulation(profile=...)`,
+  `--profile`). `mele-n150-respeaker-xvf3800` and `raspberry-pi-usb-mic` are half duplex with
+  no echo. The new `mele-n150-respeaker-xvf3800-aec` is full duplex: the array's own echo
+  canceller is modelled as a -25 dB residual echo after 60 ms.
+- Simulator: `barge_in` on a scenario says the caller talks over the agent. It is refused on a
+  half-duplex device, which would mute the caller. `summary.json` has a `device` block with the
+  profile, the duplex and the echo path.
+
 ### Fixed
+
+- Simulator: `echo_cancellation = true` in the config was ignored. `run_simulation` now puts
+  the SpeexDSP canceller in the path, which needs the `[aec]` extra.
 
 - Simulator: with an `input_rate` other than 16 kHz, `run_simulation` played the 16 kHz
   timeline at the microphone's rate, so a 48 kHz microphone heard everything three times too

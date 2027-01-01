@@ -479,6 +479,26 @@ Steps: `silence: <secs>`; `wake`, `utterance` or `audio` with a WAV path, `{file
 (`end_call()`), or, with no call, listens 3 s more before it judges.
 [`sim/scenarios/`](sim/scenarios) has a positive and a negative case, and an offline wake check.
 
+### Device profiles and the echo path
+
+`--profile` (or `run_simulation(..., profile=...)`) sets the hardware being simulated:
+
+| Profile | Microphone | Duplex | Echo at the microphone |
+|---|---|---|---|
+| `mele-n150-respeaker-xvf3800` | 16 kHz | half | none modelled |
+| `mele-n150-respeaker-xvf3800-aec` | 16 kHz | full | -25 dB after 60 ms: what the XVF3800's own echo canceller is taken to leave |
+| `raspberry-pi-usb-mic` | 48 kHz | half | none modelled |
+
+The echo is the speaker's own output, mixed into the microphone. Its level is relative to what
+was played. The -25 dB and 60 ms are round figures, not measurements of the device. For another
+value, or a device with no canceller, pass
+`run_simulation(..., echo_path=EchoPath(level_db=-10, delay_ms=80))`
+(`roark_device.audio.virtual`). On the `-aec` profile the SDK's own `echo_cancellation` stays
+off, as on the real device: the array cancels before the SDK hears anything.
+
+A scenario where the caller talks over the agent sets `barge_in: true`. It needs full duplex,
+and a half-duplex device refuses it: its microphone is muted while the agent speaks.
+
 ### Wake-word fixtures
 
 `python -m roark_device.simulate.fixtures` says "Hey Jarvis" in 12 macOS voices at two rates,

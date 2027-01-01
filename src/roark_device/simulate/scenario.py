@@ -19,6 +19,7 @@ YAML (when PyYAML is installed) or JSON, with the same keys::
       session: true                # a session opens (false: none may)
       agent_audio: true            # the agent's voice comes back, not silent
     timeout_secs: 90
+    barge_in: true                 # optional: the caller talks over the agent (full duplex only)
 
 Steps: ``silence: <secs>``; ``wake``, ``utterance`` or ``audio`` with a WAV path or a ``say``
 table (``text``/``say``, ``voice``, ``rate``); ``wait: edge | in_call | agent_done | idle`` with
@@ -127,6 +128,9 @@ class SimScenario:
     wake_word: str | None = None
     noise: Noise | None = None
     timeout_secs: float = DEFAULT_TIMEOUT_SECS
+    # The caller talks over the agent. Refused on a half-duplex device, whose microphone is
+    # muted while the agent speaks: the agent would never hear it.
+    barge_in: bool = False
 
     @classmethod
     def of(
@@ -138,6 +142,7 @@ class SimScenario:
         wake_word: str | None = None,
         noise: Noise | None = None,
         timeline: list[ScenarioStep] | None = None,
+        barge_in: bool = False,
     ) -> SimScenario:
         """A scenario built in code, with no file. Pair it with ``run_simulation(steps=...)``
         to give the microphone's steps directly (``roark_device.audio.virtual`` steps)."""
@@ -149,6 +154,7 @@ class SimScenario:
             wake_word=wake_word,
             noise=noise,
             timeout_secs=timeout_secs,
+            barge_in=barge_in,
         )
 
     @property
@@ -222,8 +228,13 @@ def load_scenario(path: str | Path) -> SimScenario:
         raise ConfigError(f"Scenario {path} not found")
     raw = _parse_text(path)
     _keys(
-        path, "scenario", raw, {"name", "wake_word", "noise", "timeline", "expect", "timeout_secs"}
+        path,
+        "scenario",
+        raw,
+        {"name", "wake_word", "noise", "timeline", "expect", "timeout_secs", "barge_in"},
     )
+    if not isinstance(raw.get("barge_in", False), bool):
+        raise _fail(path, "barge_in is true or false")
     steps = raw.get("timeline")
     if not isinstance(steps, list) or not steps:
         raise _fail(path, "timeline: a list of steps is required")
@@ -244,4 +255,5 @@ def load_scenario(path: str | Path) -> SimScenario:
         wake_word=raw.get("wake_word"),
         noise=noise,
         timeout_secs=float(raw.get("timeout_secs", DEFAULT_TIMEOUT_SECS)),
+        barge_in=raw.get("barge_in", False),
     )

@@ -9,7 +9,17 @@ See ``roark_device.simulate.scenario`` for the format and ``roark_device.audio.v
 the audio seam and its steps (``Clip``, ``Silence``, ``Gate``, ``Stream``).
 """
 
+from roark_device.simulate.profiles import PROFILES, DeviceProfile, get_profile
 from roark_device.simulate.runner import RunOutcome, run_simulation
 from roark_device.simulate.scenario import Expect, SimScenario, load_scenario
 
-__all__ = ["Expect", "RunOutcome", "SimScenario", "load_scenario", "run_simulation"]
+__all__ = [
+    "PROFILES",
+    "DeviceProfile",
+    "Expect",
+    "RunOutcome",
+    "SimScenario",
+    "get_profile",
+    "load_scenario",
+    "run_simulation",
+]

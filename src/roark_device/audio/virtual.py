@@ -12,6 +12,8 @@ the resampling, half-duplex's ``is_playing`` and the echo reference all run the 
 - The speaker keeps everything it would have played, silence included, so ``speaker.wav``
   lines up with the microphone's clock. ``plays`` records each ``play()`` call (when, how
   long, whether it was audible), for timings.
+- ``EchoPath`` makes the microphone hear the speaker, quieter and a little later, as in a room.
+  Without one (the default) nothing of the speaker reaches the microphone.
 """
 
 from __future__ import annotations
@@ -286,6 +288,47 @@ class _BlockResampler:
         return out
 
 
+@dataclass(frozen=True)
+class EchoPath:
+    """The speaker as the microphone hears it: ``level_db`` against the level it was played at
+    (digital to digital), ``delay_ms`` later.
+
+    With an echo canceller in the hardware, ``level_db`` is what that canceller leaves. The
+    microphone's block is made before the speaker's, as a sound card does, so the shortest
+    delay is one 20 ms block.
+    """
+
+    level_db: float
+    delay_ms: float = 40.0
+
+    def __post_init__(self) -> None:
+        if self.delay_ms < FRAME_MS:
+            raise ValueError(f"an echo path's delay is at least {FRAME_MS} ms")
+
+
+class _EchoLine:
+    """An ``EchoPath`` running: speaker blocks go in, what the microphone hears comes out."""
+
+    def __init__(self, path: EchoPath, speaker_rate: int, mic_rate: int) -> None:
+        self._gain = 10 ** (path.level_db / 20)
+        self._to_mic = _BlockResampler(speaker_rate, mic_rate, mic_rate * FRAME_MS // 1000)
+        # The echo of a speaker block is mixed in from the next microphone block at the
+        # earliest: that block is the first 20 ms of the delay.
+        delay = round((path.delay_ms - FRAME_MS) * mic_rate / 1000)
+        self._pending = np.zeros(delay + mic_rate * FRAME_MS // 1000, dtype=np.float32)
+
+    def played(self, block: Pcm) -> None:
+        heard = self._to_mic(block).astype(np.float32) * self._gain
+        self._pending = np.concatenate((self._pending, heard))
+
+    def mix_into(self, mic: Pcm) -> Pcm:
+        echo, self._pending = self._pending[: mic.size], self._pending[mic.size :]
+        if not echo.any():
+            return mic
+        mixed = mic.astype(np.float32) + echo
+        return np.clip(np.rint(mixed), -32768, 32767).astype(np.int16)
+
+
 @dataclass
 class _Capture:
     chunks: list[bytes] = field(default_factory=list)
@@ -304,6 +347,7 @@ class VirtualAudio(SoundDeviceAudio):
         echo_tail_secs: float = DEFAULT_ECHO_TAIL_SECS,
         clock: Callable[[], float] = time.monotonic,
         speaker_sink: Callable[[Pcm, int, float], None] | None = None,
+        echo_path: EchoPath | None = None,
     ) -> None:
         super().__init__(
             input_device="virtual",
@@ -318,6 +362,7 @@ class VirtualAudio(SoundDeviceAudio):
         # Called with every 20 ms output block (silence included), the output rate and the
         # time since the mic started, on the virtual-audio thread. Its exceptions are logged.
         self.speaker_sink = speaker_sink
+        self.echo_path = echo_path
         self._thread: threading.Thread | None = None
         self._halt = threading.Event()
         self._t0: float | None = None
@@ -368,6 +413,9 @@ class VirtualAudio(SoundDeviceAudio):
         source_block = source_rate * FRAME_MS // 1000
         to_input = _BlockResampler(source_rate, self.input_rate, in_block)
         out_block = self.output_rate * FRAME_MS // 1000
+        echo = None
+        if self.echo_path is not None:
+            echo = _EchoLine(self.echo_path, self.output_rate, source_rate)
         assert self._t0 is not None
         n = 0
         while not self._halt.is_set():
@@ -377,7 +425,8 @@ class VirtualAudio(SoundDeviceAudio):
                 time.sleep(wait)
             now = n * FRAME_MS / 1000
             try:
-                pcm = to_input(self.mic.read(source_block, now))
+                heard = self.mic.read(source_block, now)
+                pcm = to_input(heard if echo is None else echo.mix_into(heard))
                 data = pcm.astype(np.int16).tobytes()
                 self._captured_mic.chunks.append(data)
                 self._on_input(data, in_block, None, None)
@@ -385,6 +434,8 @@ class VirtualAudio(SoundDeviceAudio):
                 self._on_output(memoryview(out), out_block, None, None)
                 block = bytes(out)
                 self._captured_out.chunks.append(block)
+                if echo is not None:
+                    echo.played(np.frombuffer(block, dtype=np.int16))
                 if self.speaker_sink is not None:
                     try:
                         pcm_out = np.frombuffer(block, dtype=np.int16)

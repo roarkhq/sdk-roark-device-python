@@ -26,6 +26,7 @@ from typing import Any
 
 from roark_device.config import load_config
 from roark_device.errors import ConfigError
+from roark_device.simulate.profiles import PROFILES
 
 EXIT_CONFIG = 78
 
@@ -92,6 +93,11 @@ def _parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--device-id", help="the device id on the edge (default sim-<random>)")
     p.add_argument(
+        "--profile",
+        choices=sorted(PROFILES),
+        help="the hardware to simulate: its audio rates, duplex and echo (default: the config's)",
+    )
+    p.add_argument(
         "--full-duplex", action="store_true", help="keep the mic open while the agent speaks"
     )
     p.add_argument("-v", "--verbose", action="store_true", help="debug logging")
@@ -109,6 +115,8 @@ def main(argv: list[str] | None = None) -> int:
         overrides: dict[str, Any] = {"agent_id": args.agent, "base_url": args.base_url}
         if args.persistent or args.edge_ticket_cmd:
             overrides["persistent"] = True
+        if args.full_duplex and args.profile:
+            raise ConfigError("--full-duplex and --profile: the profile sets the duplex")
         if args.full_duplex:
             overrides["half_duplex"] = False
         if args.device_id:
@@ -145,6 +153,7 @@ def main(argv: list[str] | None = None) -> int:
                 offline=args.offline,
                 edge_tickets=tickets,
                 cache=Path("sim-runs") / ".say-cache",
+                profile=args.profile,
             )
         )
     except ConfigError as e:

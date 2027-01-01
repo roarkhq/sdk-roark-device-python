@@ -25,6 +25,7 @@ import numpy as np
 from roark_device.audio.base import SAMPLE_RATE, dbfs, is_audible
 from roark_device.audio.virtual import (
     Clip,
+    EchoPath,
     Gate,
     PlayRecord,
     Silence,
@@ -37,6 +38,7 @@ from roark_device.audio.virtual import (
 from roark_device.call import CallResult, EndReason
 from roark_device.config import DeviceConfig
 from roark_device.errors import ConfigError
+from roark_device.simulate.profiles import DeviceProfile, get_profile
 from roark_device.simulate.scenario import WAITS, ClipStep, SilenceStep, SimScenario, WaitStep
 
 if TYPE_CHECKING:
@@ -252,6 +254,8 @@ async def run_simulation(
     wake_word: Any = None,
     steps: list[Step] | None = None,
     speaker_sink: Callable[[Any, int, float], None] | None = None,
+    profile: DeviceProfile | str | None = None,
+    echo_path: EchoPath | None = None,
 ) -> RunOutcome:
     """Run ``scenario`` and write its summary and audio into ``out_dir``.
 
@@ -261,6 +265,10 @@ async def run_simulation(
     or a ``Gate`` with ``ready=None``) bound as ``wait:`` in a file. The scenario then gives
     only its name, expectations, timeout, wake word and noise bed. ``speaker_sink`` is
     ``VirtualAudio(speaker_sink=...)``: every 20 ms speaker block, live.
+
+    ``profile`` (a ``DeviceProfile`` or its id) sets the hardware's rates and duplex on
+    ``config``, and its echo path. ``echo_path`` replaces the profile's. A scenario with
+    ``barge_in`` needs full duplex.
     """
     from roark_device.cli import build_wake_word, check_wake_word
     from roark_device.client import DeviceState, RoarkDevice
@@ -271,10 +279,28 @@ async def run_simulation(
         config.wake_word = scenario.wake_word
     if wake_word is None:
         check_wake_word(config)
+    if isinstance(profile, str):
+        profile = get_profile(profile)
+    if profile is not None:
+        profile.apply(config)
+        echo_path = echo_path or profile.echo
+    if scenario.barge_in and config.half_duplex:
+        raise ConfigError(
+            f"Scenario {scenario.name!r} has the caller talk over the agent, but this device is "
+            "half duplex: its microphone is muted while the agent speaks. Use a full-duplex "
+            "profile (mele-n150-respeaker-xvf3800-aec)"
+        )
+    canceller = None
+    if config.echo_cancellation:
+        from roark_device.audio.aec import SpeexEchoCanceller
+
+        canceller = SpeexEchoCanceller()
     audio = VirtualAudio(
         input_rate=config.input_rate or SAMPLE_RATE,
         output_rate=config.output_rate or 48_000,
         speaker_sink=speaker_sink,
+        echo_canceller=canceller,
+        echo_path=echo_path,
     )
     recorder = Recorder(audio)
     engine = RecordingEngine(wake_word or build_wake_word(config, keyboard=False), recorder)
@@ -401,6 +427,16 @@ async def run_simulation(
     summary = summarize(
         scenario, recorder, timeline, described, offline=offline, error=error, timed_out=timed_out
     )
+    summary["device"] = {
+        "profile": profile.id if profile else None,
+        "half_duplex": config.half_duplex,
+        "echo_cancellation": "speexdsp"
+        if canceller
+        else (profile.echo_cancellation if profile else "none"),
+        "echo_path": {"level_db": echo_path.level_db, "delay_ms": echo_path.delay_ms}
+        if echo_path
+        else None,
+    }
     summary["files"] = {**files, "summary": str(out_dir / "summary.json")}
     passed = summary["passed"]
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2, default=str) + "\n")

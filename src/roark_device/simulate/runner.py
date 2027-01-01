@@ -15,6 +15,7 @@ import contextlib
 import json
 import logging
 import time
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
@@ -602,7 +603,11 @@ def summarize(
             "edge_connected_at": rec.edge_connected_at,
         },
         "agent_audio": {"audible_secs": agent_secs, "plays": len(plays), "level_dbfs": agent_level},
+        # As the agent sent them. Empty when it sent none: an agent on a speech-to-speech model
+        # that ends the caller's turns itself does not measure them.
         "turn_latency": latencies,
+        # Every agent event the device received, by type: tells "never sent" from "not kept".
+        "events_received": dict(Counter(e["type"] for e in rec.events)),
         "states": [{"at": t, "state": s} for t, s in rec.states],
         "timeline": [{**d, **_step_times(timeline, i)} for i, d in enumerate(described)],
         "transcript": [e for e in rec.events if e["type"] == "transcript" and e.get("final")],

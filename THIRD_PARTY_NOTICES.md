@@ -1,7 +1,8 @@
-# Third-party notices: wake-word engines and models
+# Third-party notices: wake-word engines, models and simulator rooms
 
-roark-device itself is MIT (LICENSE). Its wake-word engines and models come from these
-projects, under these licenses. None of them is CC BY-NC-SA or otherwise non-commercial.
+roark-device itself is MIT (LICENSE). Its wake-word engines and models, and the tool behind its
+simulated rooms, come from these projects, under these licenses. None of them is CC BY-NC-SA or
+otherwise non-commercial.
 
 ## The default: microWakeWord (the `[wakeword]` extra)
 
@@ -49,3 +50,10 @@ tool run separately, not a dependency). It uses two voices whose training data i
 `en_US-libritts-high` (LibriTTS, Zen et al. 2019, trained from scratch) and
 `en_GB-vctk-medium` (VCTK, Yamagishi et al., CSTR, University of Edinburgh, fine-tuned from
 Hi-Fi TTS 92, CC BY 4.0). The clips are not part of the package.
+
+## Simulator rooms (`src/roark_device/audio/rooms.npz`)
+
+| What | Where it comes from | License |
+|---|---|---|
+| The nine room impulse responses in the package | synthesised by `sim/rooms/make_impulse_responses.py` from the room sizes written in it. No recorded responses, and no one else's data | MIT (this package) |
+| pyroomacoustics 0.11.1, the tool that computes them. Run separately, not a dependency and not in the package | PyPI, [LCAV/pyroomacoustics](https://github.com/LCAV/pyroomacoustics) | MIT |

@@ -16,13 +16,14 @@ import json
 import logging
 import time
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
 from roark_device.audio.base import SAMPLE_RATE, dbfs, is_audible
+from roark_device.audio.rooms import SPEECH_DB_SPL, room_impulse_response
 from roark_device.audio.virtual import (
     Clip,
     EchoPath,
@@ -38,7 +39,11 @@ from roark_device.audio.virtual import (
 from roark_device.call import CallResult, EndReason
 from roark_device.config import DeviceConfig
 from roark_device.errors import ConfigError
-from roark_device.simulate.profiles import DeviceProfile, get_profile
+from roark_device.simulate.profiles import (
+    DEFAULT_MIC_SENSITIVITY_DBFS,
+    DeviceProfile,
+    get_profile,
+)
 from roark_device.simulate.scenario import WAITS, ClipStep, SilenceStep, SimScenario, WaitStep
 
 if TYPE_CHECKING:
@@ -158,8 +163,26 @@ def _noise(scenario: SimScenario) -> tuple[Any, float]:
     return read_wav(scenario.noise.path, SAMPLE_RATE), scenario.noise.gain_db
 
 
+def _in_room(step: Step, scenario: SimScenario) -> Step:
+    """``step`` as said by the scenario's caller in its room. What the step sets itself stays."""
+    if scenario.room is None or not isinstance(step, Clip | Stream):
+        return step
+    response, level = step.impulse_response, step.level_db_spl
+    if response is None:
+        response = room_impulse_response(scenario.room, scenario.caller_distance or "near")
+    return replace(
+        step,
+        impulse_response=response,
+        level_db_spl=SPEECH_DB_SPL if level is None else level,
+    )
+
+
 def build_timeline(
-    scenario: SimScenario, *, cache: Path, waiter: Waiter
+    scenario: SimScenario,
+    *,
+    cache: Path,
+    waiter: Waiter,
+    mic_sensitivity_dbfs: float = DEFAULT_MIC_SENSITIVITY_DBFS,
 ) -> tuple[Timeline, list[dict[str, Any]]]:
     """The timeline of a scenario's own steps (from its file)."""
     steps: list[Step] = []
@@ -175,16 +198,23 @@ def build_timeline(
             assert isinstance(step, ClipStep)
             path = step.resolve(cache)
             pcm = read_wav(path, SAMPLE_RATE)
-            steps.append(Clip(pcm, step.kind, step.label))
+            steps.append(_in_room(Clip(pcm, step.kind, step.label), scenario))
             described.append(
                 {step.kind: step.label, "file": str(path), "secs": round(pcm.size / SAMPLE_RATE, 2)}
             )
     noise, gain = _noise(scenario)
-    return Timeline(steps, noise=noise, noise_gain_db=gain), described
+    timeline = Timeline(
+        steps, noise=noise, noise_gain_db=gain, mic_sensitivity_dbfs=mic_sensitivity_dbfs
+    )
+    return timeline, described
 
 
 def timeline_of(
-    steps: list[Step], scenario: SimScenario, *, waiter: Waiter | None = None
+    steps: list[Step],
+    scenario: SimScenario,
+    *,
+    waiter: Waiter | None = None,
+    mic_sensitivity_dbfs: float = DEFAULT_MIC_SENSITIVITY_DBFS,
 ) -> tuple[Timeline, list[dict[str, Any]]]:
     """A timeline from steps given in code, with the scenario's noise bed.
 
@@ -209,9 +239,12 @@ def timeline_of(
             described.append({"stream": step.name})
         else:
             described.append({step.kind: step.name, "secs": round(step.pcm.size / SAMPLE_RATE, 2)})
-        bound.append(step)
+        bound.append(_in_room(step, scenario))
     noise, gain = _noise(scenario)
-    return Timeline(bound, noise=noise, noise_gain_db=gain), described
+    timeline = Timeline(
+        bound, noise=noise, noise_gain_db=gain, mic_sensitivity_dbfs=mic_sensitivity_dbfs
+    )
+    return timeline, described
 
 
 def _call_over(recorder: Recorder) -> bool:
@@ -267,8 +300,12 @@ async def run_simulation(
     ``VirtualAudio(speaker_sink=...)``: every 20 ms speaker block, live.
 
     ``profile`` (a ``DeviceProfile`` or its id) sets the hardware's rates and duplex on
-    ``config``, and its echo path. ``echo_path`` replaces the profile's. A scenario with
-    ``barge_in`` needs full duplex.
+    ``config``, its echo path and its microphone's sensitivity. ``echo_path`` replaces the
+    profile's. A scenario with ``barge_in`` needs full duplex.
+
+    A scenario with a ``room`` puts every ``Clip`` and ``Stream`` in it, at ``caller_distance``
+    and the level of speech, unless the step has its own ``impulse_response`` or
+    ``level_db_spl``. The echo path gets the room too. The noise bed is left as it is.
     """
     from roark_device.cli import build_wake_word, check_wake_word
     from roark_device.client import DeviceState, RoarkDevice
@@ -290,6 +327,10 @@ async def run_simulation(
             "half duplex: its microphone is muted while the agent speaks. Use a full-duplex "
             "profile (mele-n150-respeaker-xvf3800-aec)"
         )
+    sensitivity = profile.mic_sensitivity_dbfs if profile else DEFAULT_MIC_SENSITIVITY_DBFS
+    if echo_path is not None and scenario.room and echo_path.impulse_response is None:
+        speaker = room_impulse_response(scenario.room, "speaker")
+        echo_path = replace(echo_path, impulse_response=speaker)
     canceller = None
     if config.echo_cancellation:
         from roark_device.audio.aec import SpeexEchoCanceller
@@ -316,9 +357,13 @@ async def run_simulation(
 
     waiter = waiters(recorder, offline=offline, edge_ready=edge_ready)
     if steps is not None:
-        timeline, described = timeline_of(steps, scenario, waiter=waiter)
+        timeline, described = timeline_of(
+            steps, scenario, waiter=waiter, mic_sensitivity_dbfs=sensitivity
+        )
     else:
-        timeline, described = build_timeline(scenario, cache=cache, waiter=waiter)
+        timeline, described = build_timeline(
+            scenario, cache=cache, waiter=waiter, mic_sensitivity_dbfs=sensitivity
+        )
     audio.mic = timeline
 
     def on_state(state: DeviceState) -> None:
@@ -436,7 +481,13 @@ async def run_simulation(
         "echo_path": {"level_db": echo_path.level_db, "delay_ms": echo_path.delay_ms}
         if echo_path
         else None,
+        "mic_sensitivity_dbfs": sensitivity,
     }
+    summary["room"] = (
+        {"name": scenario.room, "caller_distance": scenario.caller_distance or "near"}
+        if scenario.room
+        else None
+    )
     summary["files"] = {**files, "summary": str(out_dir / "summary.json")}
     passed = summary["passed"]
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2, default=str) + "\n")

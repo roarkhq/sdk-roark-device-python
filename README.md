@@ -499,6 +499,30 @@ off, as on the real device: the array cancels before the SDK hears anything.
 A scenario where the caller talks over the agent sets `barge_in: true`. It needs full duplex,
 and a half-duplex device refuses it: its microphone is muted while the agent speaks.
 
+### Rooms
+
+By default the caller's audio reaches the microphone as it was recorded. A `room` in the scenario
+(or `SimScenario.of(..., room="kitchen", caller_distance="across-room")`) puts the caller in one:
+
+| `room` | Size | Reverberation (RT60) | `near` | `across-room` |
+|---|---|---|---|---|
+| `small-bedroom` | 3.4 × 3.0 m | 0.3 s | 0.7 m | 3.0 m |
+| `living-room` | 5.6 × 4.4 m | 0.5 s | 0.8 m | 4.4 m |
+| `kitchen` | 4.2 × 3.2 m | 0.7 s | 0.9 m | 3.7 m |
+
+`caller_distance` is `near` by default. Every clip and stream is then set to 65 dB SPL at 1 m
+(someone talking to a device) and goes through the room and the profile's microphone sensitivity.
+The sensitivities are estimates, and the rooms are empty boxes with no beamformer after them, so
+use them to compare runs, not to predict a real room. Expect some wakes to be missed: that is the
+point.
+
+For a source of its own, from code: `Clip(pcm, impulse_response=..., level_db_spl=55)`, or
+`Stream(source, source_dbfs=-20, ...)` for a live voice, whose level cannot be measured ahead
+(-23 dBFS is assumed). `roark_device.audio.rooms.room_impulse_response(room, source)` gives the
+shipped responses. The noise bed stays at its own level at the microphone;
+`Timeline(noise_impulse_response=...)` puts it in the room. The summary's times are the dry
+voice's, so a word ends when the caller stops, not when the room does.
+
 ### Wake-word fixtures
 
 `python -m roark_device.simulate.fixtures` says "Hey Jarvis" in 12 macOS voices at two rates,

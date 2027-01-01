@@ -15,9 +15,18 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   `--profile`). `mele-n150-respeaker-xvf3800` and `raspberry-pi-usb-mic` are half duplex with
   no echo. The new `mele-n150-respeaker-xvf3800-aec` is full duplex: the array's own echo
   canceller is modelled as a -25 dB residual echo after 60 ms.
+- Simulator: rooms. `room` (`small-bedroom`, `living-room`, `kitchen`) and `caller_distance`
+  (`near`, `across-room`) on a scenario put the caller in a reverberant room, with speech at
+  65 dB SPL through the profile's `mic_sensitivity_dbfs` (an estimate for now). The echo path
+  gets the room's reverberation too.
+- Simulator: the hooks under it. `Clip` and `Stream` take an `impulse_response` and a
+  `level_db_spl`, `Timeline` a `noise_impulse_response` and a `mic_sensitivity_dbfs`, and
+  `EchoPath` an `impulse_response`. `roark_device.audio.rooms` has the responses. They are
+  synthesised with pyroomacoustics (MIT), by `sim/rooms/make_impulse_responses.py`, and there
+  is no new dependency. Steps without these play the same samples as before.
 - Simulator: `barge_in` on a scenario says the caller talks over the agent. It is refused on a
   half-duplex device, which would mute the caller. `summary.json` has a `device` block with the
-  profile, the duplex and the echo path.
+  profile, the duplex and the echo path, and a `room` block.
 
 ### Fixed
 

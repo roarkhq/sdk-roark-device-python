@@ -6,6 +6,12 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Fixed
+
+- Simulator: with an `input_rate` other than 16 kHz, `run_simulation` played the 16 kHz
+  timeline at the microphone's rate, so a 48 kHz microphone heard everything three times too
+  fast and too high. The timeline is now resampled to the microphone's rate.
+
 ## [0.7.0] - 2027-01-01
 
 ### Changed

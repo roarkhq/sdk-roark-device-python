@@ -120,6 +120,25 @@ async def test_virtual_audio_resamples_a_48k_microphone(tmp_path):
     assert read_wav(files["mic"], 48_000).size >= clip.size
 
 
+@pytest.mark.parametrize("input_rate", [16_000, 44_100, 48_000])
+async def test_a_16k_timeline_keeps_its_pitch_and_length_on_any_microphone(input_rate):
+    # A 48 kHz microphone used to play the 16 kHz timeline three times too fast.
+    timeline = Timeline([Clip(tone(0.4))])
+    audio = VirtualAudio(timeline, input_rate=input_rate)
+    await audio.start()
+    try:
+        heard = np.concatenate([await audio.read() for _ in range(30)])
+    finally:
+        await audio.stop()
+    audible = np.flatnonzero(np.abs(heard) > 1000)
+    assert (audible[-1] - audible[0]) / SAMPLE_RATE == pytest.approx(0.4, abs=0.01)
+    middle = heard[audible[0] + 800 : audible[0] + 4800].astype(float)
+    peak_hz = np.abs(np.fft.rfft(middle)).argmax() * SAMPLE_RATE / middle.size
+    assert peak_hz == pytest.approx(440, abs=5)
+    assert timeline.log[0].ended_at == pytest.approx(0.4)
+    assert audio.mic_pcm().size % (input_rate // 50) == 0
+
+
 def test_virtual_is_an_audio_backend_in_the_config(tmp_path):
     path = tmp_path / "roark-device.toml"
     path.write_text('audio_backend = "virtual"\n')

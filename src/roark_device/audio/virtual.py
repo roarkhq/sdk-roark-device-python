@@ -62,6 +62,10 @@ def write_wav(path: str | Path, pcm: Pcm, rate: int) -> None:
 
 
 class MicSource(Protocol):
+    """What the virtual microphone hears. A source with a ``rate`` attribute (``Timeline``) is
+    read at that rate and resampled to the microphone's; without one, ``read`` is asked for
+    samples at the microphone's own ``input_rate``."""
+
     def read(self, samples: int, now: float) -> Pcm:
         """The next ``samples`` of microphone audio; ``now`` is seconds since the mic started."""
         ...
@@ -263,6 +267,25 @@ class PlayRecord:
     audible: bool
 
 
+class _BlockResampler:
+    """Resamples 20 ms blocks to blocks of exactly ``block`` samples, as a sound card delivers
+    them. The resampler's first output is short while its filter fills; that gap goes in front
+    as silence, so every later block is whole."""
+
+    def __init__(self, from_rate: int, to_rate: int, block: int) -> None:
+        self._resample = Resampler(from_rate, to_rate)
+        self._block = block
+        self._pending = np.zeros(0, dtype=np.int16)
+
+    def __call__(self, pcm: Pcm) -> Pcm:
+        self._pending = np.concatenate((self._pending, self._resample(pcm)))
+        short = self._block - self._pending.size
+        if short > 0:
+            self._pending = np.concatenate((np.zeros(short, dtype=np.int16), self._pending))
+        out, self._pending = self._pending[: self._block], self._pending[self._block :]
+        return out
+
+
 @dataclass
 class _Capture:
     chunks: list[bytes] = field(default_factory=list)
@@ -341,6 +364,9 @@ class VirtualAudio(SoundDeviceAudio):
     def _pace(self) -> None:
         """What PortAudio's callbacks would do: one 20 ms block each way, on a real-time clock."""
         in_block = self.input_rate * FRAME_MS // 1000
+        source_rate = int(getattr(self.mic, "rate", self.input_rate))
+        source_block = source_rate * FRAME_MS // 1000
+        to_input = _BlockResampler(source_rate, self.input_rate, in_block)
         out_block = self.output_rate * FRAME_MS // 1000
         assert self._t0 is not None
         n = 0
@@ -351,7 +377,7 @@ class VirtualAudio(SoundDeviceAudio):
                 time.sleep(wait)
             now = n * FRAME_MS / 1000
             try:
-                pcm = self.mic.read(in_block, now)
+                pcm = to_input(self.mic.read(source_block, now))
                 data = pcm.astype(np.int16).tobytes()
                 self._captured_mic.chunks.append(data)
                 self._on_input(data, in_block, None, None)

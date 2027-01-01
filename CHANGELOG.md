@@ -6,7 +6,7 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
-## [Unreleased]
+## [0.7.0] - 2027-01-01
 
 ### Changed
 
@@ -40,7 +40,6 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   whose data is CC BY 4.0 (120 "Hey Jarvis" clips from 60 speakers, 192 negatives), for
   `--score`.
 - `docs/wake-word-training.md`: the notes for training a wake word of our own, on hold.
-
 - `python -m roark_device.simulate.fixtures --phrase "Hey Roark"`: the wake clips say that
   phrase instead of "Hey Jarvis", so a model of your own (`--wake-word my_model.onnx`) is
   scored on the same voices, rates and negatives.

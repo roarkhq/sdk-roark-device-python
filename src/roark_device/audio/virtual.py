@@ -406,7 +406,8 @@ class _EchoLine:
         if not echo.any():
             return mic
         mixed = mic.astype(np.float32) + echo
-        return np.clip(np.rint(mixed), -32768, 32767).astype(np.int16)
+        out: Pcm = np.clip(np.rint(mixed), -32768, 32767).astype(np.int16)
+        return out
 
 
 @dataclass

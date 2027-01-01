@@ -28,16 +28,26 @@ from pathlib import Path
 from typing import Any, Protocol
 
 import numpy as np
+import numpy.typing as npt
 
 from roark_device.audio.aec import EchoCanceller
 from roark_device.audio.base import FRAME_MS, SAMPLE_RATE, Pcm, is_audible
 from roark_device.audio.resample import Resampler
+from roark_device.audio.rooms import (
+    ImpulseResponse,
+    Reverb,
+    level_gain_db,
+    speech_dbfs,
+    unit_energy,
+)
 from roark_device.audio.sounddevice_io import DEFAULT_ECHO_TAIL_SECS, SoundDeviceAudio
 
 logger = logging.getLogger(__name__)
 
 # A USB speakerphone's usual rate: the agent's 48 kHz audio goes through the real resampler.
 DEFAULT_VIRTUAL_OUTPUT_RATE = 48_000
+# The speech level a live Stream is taken to have, when it does not say: a usual TTS level.
+DEFAULT_STREAM_DBFS = -23.0
 
 
 def read_wav(path: str | Path, rate: int = SAMPLE_RATE) -> Pcm:
@@ -75,11 +85,18 @@ class MicSource(Protocol):
 
 @dataclass
 class Clip:
-    """Audio the microphone plays once. ``kind`` and ``name`` are for the run summary."""
+    """Audio the microphone plays once. ``kind`` and ``name`` are for the run summary.
+
+    ``impulse_response`` (at the timeline's rate, 16 kHz) puts it in a room: see
+    ``roark_device.audio.rooms``. ``level_db_spl`` sets how loud it is 1 m from its source, on a
+    ``Timeline`` with a ``mic_sensitivity_dbfs``; None keeps the level it has.
+    """
 
     pcm: Pcm
     kind: str = "audio"
     name: str = ""
+    impulse_response: ImpulseResponse | None = None
+    level_db_spl: float | None = None
 
 
 @dataclass
@@ -128,10 +145,19 @@ class Stream:
 
     While the source has nothing queued it gives zeros and the step goes on. A short
     read is padded with zeros, a long one cut to the block.
+
+    ``impulse_response`` (at the timeline's rate, 16 kHz) puts it in a room: see
+    ``roark_device.audio.rooms``. ``level_db_spl`` sets how loud it is 1 m from its source, on a
+    ``Timeline`` with a ``mic_sensitivity_dbfs``; None keeps the level it has.
+    A live source cannot be measured ahead, so ``level_db_spl`` also needs the level it speaks
+    at, ``source_dbfs`` (``rooms.speech_dbfs`` of a sample of it).
     """
 
     source: StreamSource
     name: str = "stream"
+    impulse_response: ImpulseResponse | None = None
+    level_db_spl: float | None = None
+    source_dbfs: float = DEFAULT_STREAM_DBFS
 
 
 Step = Clip | Silence | Gate | Stream
@@ -158,8 +184,23 @@ def last_audible_secs(pcm: Pcm, rate: int) -> float:
     return 0.0
 
 
+def _loop_in_room(noise: npt.NDArray[np.float32], h: ImpulseResponse) -> npt.NDArray[np.float32]:
+    """A looped sound through a room, at the same level: convolved round the loop, so it still
+    joins up with itself."""
+    wrapped = np.zeros(noise.size, dtype=np.float32)
+    np.add.at(wrapped, np.arange(h.size) % noise.size, unit_energy(h))
+    spectrum = np.fft.rfft(noise) * np.fft.rfft(wrapped)
+    return np.fft.irfft(spectrum, noise.size).astype(np.float32)
+
+
 class Timeline:
-    """Clips, silences and gates in order, then silence; an optional looped noise bed under all."""
+    """Clips, silences and gates in order, then silence; an optional looped noise bed under all.
+
+    ``mic_sensitivity_dbfs`` is what the microphone gives for 94 dB SPL, for the steps with a
+    ``level_db_spl``. ``noise_impulse_response`` puts the noise bed in the room, at the level
+    ``noise_gain_db`` gives it. The log's times are the dry sound's: a word ends when its
+    speaker stops, not when the room does.
+    """
 
     def __init__(
         self,
@@ -168,10 +209,17 @@ class Timeline:
         rate: int = SAMPLE_RATE,
         noise: Pcm | None = None,
         noise_gain_db: float = 0.0,
+        noise_impulse_response: ImpulseResponse | None = None,
+        mic_sensitivity_dbfs: float | None = None,
     ) -> None:
         self.steps = steps
         self.rate = rate
+        self.mic_sensitivity_dbfs = mic_sensitivity_dbfs
+        self._gains = [self._gain(i, step) for i, step in enumerate(steps)]
+        self._reverb = Reverb()
         self._noise = None if noise is None or noise.size == 0 else noise.astype(np.float32)
+        if self._noise is not None and noise_impulse_response is not None:
+            self._noise = _loop_in_room(self._noise, noise_impulse_response)
         self._noise_gain = 10 ** (noise_gain_db / 20)
         self._noise_pos = 0
         self._index = 0
@@ -179,6 +227,26 @@ class Timeline:
         self._gate_started: float | None = None
         self.log: list[StepLog] = []
         self._lock = threading.Lock()
+
+    def _gain(self, i: int, step: Step) -> float:
+        if not isinstance(step, Clip | Stream) or step.level_db_spl is None:
+            return 1.0
+        if self.mic_sensitivity_dbfs is None:
+            raise ValueError(f"steps[{i}] has a level_db_spl: the timeline needs the microphone's")
+        source = step.source_dbfs if isinstance(step, Stream) else speech_dbfs(step.pcm, self.rate)
+        if source <= -96.0:
+            return 1.0  # silence has no level to set
+        return float(
+            10 ** (level_gain_db(step.level_db_spl, source, self.mic_sensitivity_dbfs) / 20)
+        )
+
+    def _sound(self, out: Pcm, at: int, pcm: Pcm, step: Clip | Stream) -> None:
+        """``pcm`` of ``step`` into the block: as it is, or through its level and its room."""
+        gain = self._gains[self._index]
+        if step.impulse_response is None and gain == 1.0:
+            out[at : at + pcm.size] = pcm
+        else:
+            self._reverb.add(at, pcm.astype(np.float32) * np.float32(gain), step.impulse_response)
 
     @property
     def done(self) -> bool:
@@ -232,7 +300,7 @@ class Timeline:
                     want = samples - filled
                     got = np.asarray(step.source.read(want, at), dtype=np.int16).reshape(-1)
                     got = got[:want]
-                    out[filled : filled + got.size] = got
+                    self._sound(out, filled, got, step)
                     n = self.rate * FRAME_MS // 1000
                     for end in range(got.size, 0, -n):
                         if is_audible(got[max(0, end - n) : end]):
@@ -246,13 +314,16 @@ class Timeline:
                 else:
                     total = step.pcm.size
                     take = min(samples - filled, total - self._offset)
-                    out[filled : filled + take] = step.pcm[self._offset : self._offset + take]
+                    self._sound(out, filled, step.pcm[self._offset : self._offset + take], step)
                     if self._offset == 0:
                         entry.last_audible_at = at + last_audible_secs(step.pcm, self.rate)
                 self._offset += take
                 filled += take
                 if self._offset >= total:
                     self._advance(now + filled / self.rate)
+            ringing = self._reverb.take(samples)
+            if ringing is not None:
+                out = np.clip(out + ringing, -32768, 32767).astype(np.int16)
             if self._noise is not None:
                 idx = (self._noise_pos + np.arange(samples)) % self._noise.size
                 self._noise_pos = int((self._noise_pos + samples) % self._noise.size)
@@ -295,11 +366,13 @@ class EchoPath:
 
     With an echo canceller in the hardware, ``level_db`` is what that canceller leaves. The
     microphone's block is made before the speaker's, as a sound card does, so the shortest
-    delay is one 20 ms block.
+    delay is one 20 ms block. ``impulse_response`` gives the echo a room's reverberation (16 kHz,
+    or the timeline's rate); the level stays ``level_db``.
     """
 
     level_db: float
     delay_ms: float = 40.0
+    impulse_response: ImpulseResponse | None = field(default=None, compare=False)
 
     def __post_init__(self) -> None:
         if self.delay_ms < FRAME_MS:
@@ -311,6 +384,9 @@ class _EchoLine:
 
     def __init__(self, path: EchoPath, speaker_rate: int, mic_rate: int) -> None:
         self._gain = 10 ** (path.level_db / 20)
+        h = path.impulse_response
+        self._response = None if h is None else unit_energy(h)
+        self._reverb = Reverb()
         self._to_mic = _BlockResampler(speaker_rate, mic_rate, mic_rate * FRAME_MS // 1000)
         # The echo of a speaker block is mixed in from the next microphone block at the
         # earliest: that block is the first 20 ms of the delay.
@@ -319,6 +395,10 @@ class _EchoLine:
 
     def played(self, block: Pcm) -> None:
         heard = self._to_mic(block).astype(np.float32) * self._gain
+        if self._response is not None:
+            self._reverb.add(0, heard, self._response)
+            ringing = self._reverb.take(heard.size)
+            heard = heard * 0 if ringing is None else ringing
         self._pending = np.concatenate((self._pending, heard))
 
     def mix_into(self, mic: Pcm) -> Pcm:

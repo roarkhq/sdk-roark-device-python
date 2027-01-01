@@ -19,6 +19,8 @@ YAML (when PyYAML is installed) or JSON, with the same keys::
       session: true                # a session opens (false: none may)
       agent_audio: true            # the agent's voice comes back, not silent
     timeout_secs: 90
+    room: living-room              # optional: small-bedroom, living-room or kitchen
+    caller_distance: across-room   # in a room: near (the default) or across-room
     barge_in: true                 # optional: the caller talks over the agent (full duplex only)
 
 Steps: ``silence: <secs>``; ``wake``, ``utterance`` or ``audio`` with a WAV path or a ``say``
@@ -36,6 +38,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from roark_device.audio.rooms import CALLER_DISTANCES, ROOMS
 from roark_device.errors import ConfigError
 
 CLIP_KINDS = ("wake", "utterance", "audio")
@@ -131,6 +134,22 @@ class SimScenario:
     # The caller talks over the agent. Refused on a half-duplex device, whose microphone is
     # muted while the agent speaks: the agent would never hear it.
     barge_in: bool = False
+    # Every sound of the timeline comes from a caller in this room (``rooms.ROOMS``), at this
+    # distance (``rooms.CALLER_DISTANCES``, default near). None: as recorded, no room.
+    room: str | None = None
+    caller_distance: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.room is not None and self.room not in ROOMS:
+            raise ConfigError(f"room is one of {', '.join(ROOMS)}, not {self.room!r}")
+        if self.caller_distance is not None:
+            if self.caller_distance not in CALLER_DISTANCES:
+                raise ConfigError(
+                    f"caller_distance is one of {', '.join(CALLER_DISTANCES)}, "
+                    f"not {self.caller_distance!r}"
+                )
+            if self.room is None:
+                raise ConfigError("caller_distance needs a room")
 
     @classmethod
     def of(
@@ -143,6 +162,8 @@ class SimScenario:
         noise: Noise | None = None,
         timeline: list[ScenarioStep] | None = None,
         barge_in: bool = False,
+        room: str | None = None,
+        caller_distance: str | None = None,
     ) -> SimScenario:
         """A scenario built in code, with no file. Pair it with ``run_simulation(steps=...)``
         to give the microphone's steps directly (``roark_device.audio.virtual`` steps)."""
@@ -155,6 +176,8 @@ class SimScenario:
             noise=noise,
             timeout_secs=timeout_secs,
             barge_in=barge_in,
+            room=room,
+            caller_distance=caller_distance,
         )
 
     @property
@@ -231,7 +254,17 @@ def load_scenario(path: str | Path) -> SimScenario:
         path,
         "scenario",
         raw,
-        {"name", "wake_word", "noise", "timeline", "expect", "timeout_secs", "barge_in"},
+        {
+            "name",
+            "wake_word",
+            "noise",
+            "timeline",
+            "expect",
+            "timeout_secs",
+            "barge_in",
+            "room",
+            "caller_distance",
+        },
     )
     if not isinstance(raw.get("barge_in", False), bool):
         raise _fail(path, "barge_in is true or false")
@@ -256,4 +289,6 @@ def load_scenario(path: str | Path) -> SimScenario:
         noise=noise,
         timeout_secs=float(raw.get("timeout_secs", DEFAULT_TIMEOUT_SECS)),
         barge_in=raw.get("barge_in", False),
+        room=raw.get("room"),
+        caller_distance=raw.get("caller_distance"),
     )

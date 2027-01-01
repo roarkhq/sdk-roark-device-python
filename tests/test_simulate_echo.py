@@ -140,6 +140,7 @@ async def test_a_run_on_each_profile_says_what_it_simulated(tmp_path, profile):
             "half_duplex": False,
             "echo_cancellation": "on-chip",
             "echo_path": {"level_db": -25.0, "delay_ms": 60.0},
+            "mic_sensitivity_dbfs": 0.0,
         }
     else:
         assert device["half_duplex"] is True and device["echo_path"] is None
